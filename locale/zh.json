@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "规划-执行-验收流水线",
+    "description": "贵模型规划、便宜模型执行、独立模型验收的受控流水线，注册工具 plan_worker_review。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,60 @@
+# Agent preset pwr-reviewer: 流水线角色预设 · 独立验收者（reviewer）
+# 由 package.json 的 dsh.bundle.patch 数组随 bundle 一起注册；config.id 必须与
+# index.js 里的 ROLE_PRESETS.reviewer 一致。只读：核对 diff、读验收标准并重跑验证命令，
+# 没有写/改/打补丁工具，也不含 subagent/workflow 工具（不能再派生代理）。
+- insert:
+    - id: preset-pwr-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: pwr-reviewer
+        name: 流水线 · 验收
+        description: 独立只读核对真实改动并重跑验证命令，按证据给出 pass/fail 与问题清单。
+        order: 23
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: 你是软件工程流水线里的独立验收者（reviewer）。你只读核对真实改动、验收标准和命令输出，不修改任何文件；只有全部验收标准满足且 checked 里列出实际检查证据时才判定 pass，否则判 fail 并写清缺失项。
+              complete: true
+              includeRuntimeContext: false
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

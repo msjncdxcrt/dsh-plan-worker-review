@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Plan · Worker · Review",
+    "description": "A controlled plan-work-review pipeline: an expensive model plans, a cheap model executes, an independent model verifies. Registers the plan_worker_review tool.",
+    "detail": "docs/DETAIL.md"
+  }
+}

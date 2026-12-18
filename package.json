@@ -1,0 +1,35 @@
+{
+  "name": "dsh-plan-worker-review",
+  "version": "0.1.0",
+  "description": "规划-执行-验收三段式流水线：贵模型规划、便宜模型执行、独立模型验收（工具 plan_worker_review）",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./index.js",
+    "./presets/*.patch.yml": "./presets/*.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "presets",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml",
+        "./presets/pwr-planner.patch.yml",
+        "./presets/pwr-worker.patch.yml",
+        "./presets/pwr-reviewer.patch.yml"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.1"
+  }
+}
