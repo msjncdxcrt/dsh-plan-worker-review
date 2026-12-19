@@ -115,5 +115,6 @@
   - `pwr-143427be4fc04bfc`：`verdict=pass 轮数=1`（首次跑通规划 → 执行 → 验收；备注显示当时 planner 仍走旧路由 `a6/deepseek-v4.1-flash-1214`，原因是进程内缓存了旧 settings，随后加入 `fileStamp` 热读取）。
   - `pwr-561a9c05ea9b42a7`：`verdict=pass 轮数=1`，只读类任务（`kind=readonly`，worker `files_to_modify` 为空，reviewer pass）。
   - `pwr-e091d0cd25b141ce`：`verdict=fail 轮数=1`，reviewer 正确判 fail——任务自带的验收标准「`git status --short` 为空」因仓库本有未提交改动而不成立。
-- **尚未验证（不夸大）**：settings 已保存 planner `a6c/claude-opus-5-5`、worker `a6/deepseek-v4.1-flash-1017`、reviewer `a6/kimi-k3.1-pro`，但上述三次运行的备注中 planner 路由仍是 `a6/deepseek-v4.1-flash-1214`；`fileStamp` 热读取加入并重启后，尚未有一次真实运行在备注里显示 `a6c/claude-opus-5-5` 已生效。需要在真实会话再跑一次最小任务，核对 `notes` 中的「角色路由」与子会话 `model/selection`。
+- **三级路由已确认生效**：DSH 重启并恢复 profile patch 中的插件 insert 后，重新调用 `plan_worker_review` 得到 job `pwr-841a7baa49324f98`，`verdict=pass 轮数=1`（`kind=readonly`），备注「角色路由」显示：planner `a6c/claude-opus-5-5`、worker `a6/deepseek-v4.1-flash-1017`、reviewer `a6/kimi-k3.1-pro`，三个角色的 provider/model 与「三级模型」标签页保存的 settings 一致。此前 `pwr-143427be4fc04bfc` 等三次运行的 planner 仍走 `a6/deepseek-v4.1-flash-1214`，原因是进程内缓存了旧 settings；加入 `fileStamp` 热读取并重启后，本条运行首次确认 planner 路由生效。
+- **升级注意（profile patch 可能被重写）**：DSH 重启后，用户 profile 的 `cordis.patch.yml` 曾被重写，`plan-worker-review` 的 `insert` 条目丢失（只留下注释）。需重新把插件 bundle 的 `insert` 块写回 profile patch 末尾（`id: plan-worker-review`，`name: dsh-plan-worker-review`）并重启；否则「三级模型」标签页和 `plan_worker_review` 工具都不出现。
 - **上一版遗留说明**：v0.4.0 时上游规划/验收模型返回 HTTP 400 导致真实 E2E 未完成；v0.5.0 已修复路由并完成真实三段运行（见上）。
