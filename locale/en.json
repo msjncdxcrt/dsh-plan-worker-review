@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Plan · Worker · Review",
-    "description": "A controlled plan-work-review pipeline: an expensive model plans, a cheap model executes, an independent model verifies. Registers the plan_worker_review tool.",
+    "description": "A three-tier plan-work-review pipeline: a strong model plans, a low-cost model executes, an independent model verifies. Registers the plan_worker_review tool and a 'Three-tier models' conversation tab for choosing all three models.",
     "detail": "docs/DETAIL.md"
   }
 }

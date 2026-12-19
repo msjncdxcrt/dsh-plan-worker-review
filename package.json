@@ -1,31 +1,35 @@
 {
   "name": "dsh-plan-worker-review",
-  "version": "0.1.0",
-  "description": "规划-执行-验收三段式流水线：贵模型规划、便宜模型执行、独立模型验收（工具 plan_worker_review）",
+  "version": "0.5.0",
+  "description": "规划-执行-验收三段式流水线：贵模型规划、便宜模型执行、独立模型验收；支持强制流水线自动路由、调用子代理时强制流水线与三级模型自由配置",
   "type": "module",
   "private": true,
   "exports": {
     ".": "./index.js",
-    "./presets/*.patch.yml": "./presets/*.patch.yml",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
-    "presets",
     "locale",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
-      "patch": [
-        "./cordis.patch.yml",
-        "./presets/pwr-planner.patch.yml",
-        "./presets/pwr-worker.patch.yml",
-        "./presets/pwr-reviewer.patch.yml"
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   },

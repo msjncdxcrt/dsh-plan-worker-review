@@ -3,7 +3,7 @@
  *
  * 「贵模型规划 → 便宜模型执行 → 独立模型验收」的受控流水线。
  *
- * 宿主契约来源（DSH 0.3.0-rc.3，均为运行时核对过的源码位置）：
+ * 宿主契约来源（DSH 0.3.0-rc.4，均为运行时核对过的源码位置）：
  * - defineTool / 参数与输出 schema DSL：
  *   node_modules/@deepseek-ai/dsh-tools/src/schema.ts:559 (defineTool)、:484 (DefineToolOptions)、:368 (object 必须显式 additionalProperties)
  * - exec.agent / exec.signal：
@@ -16,48 +16,51 @@
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 /** Cordis 服务名，与宿主 register 的服务标识一致。 */
 export const name = 'plan-worker-review'
 
 /** apply 前等待的服务：工具注册表与子代理运行时。 */
-export const inject = ['tools', 'subagents']
+// connection 必须作为硬依赖等待就绪：Web 标签页的设置读取/保存走它注册的 Fetch 路由。
+// 若只在 apply 时用 ctx.get('connection') 探测，插件先于连接服务启动时会静默跳过注册。
+export const inject = ['tools', 'subagents', 'connection']
 
 /**
- * 插件配置 Schema（volatile 字段可在设置界面实时编辑）。
- *
- * 三级模型设定：
- * - orchestrator（协调者/运营）：中档模型，负责整体协调，两级模式下的父代理
- * - planner（方案设计）：贵模型，读码出方案 + 验收标准
- * - worker（执行）：便宜模型，照方案改代码
- * - reviewer（验收）：贵模型或中档模型，只读核对 diff、跑验证命令
+ * 插件默认配置（volatile 字段可由宿主配置层实时覆盖）。
+ * 日常改模型请在会话顶部的「三级模型」标签页里保存，保存值优先于这里的默认值。
  */
 export const Config = z.object({
-  orchestrator: z.object({
-    provider: z.string().default('a6'),
-    model: z.string().default('glm-5.4'),
-  }).volatile().description('协调者模型（两级模式下的运营者），中档模型如 glm-5.4 / deepseek-v4.1-flash-1214'),
   planner: z.object({
     provider: z.string().default('a6c'),
     model: z.string().default('claude-opus-5-5'),
-  }).volatile().description('方案设计模型，默认使用 a6c/claude-opus-5-5'),
+  }).volatile().description('一级·方案设计模型，默认使用 a6c/claude-opus-5-5'),
   worker: z.object({
     provider: z.string().default('a6'),
     model: z.string().default('deepseek-v4.1-flash-1017'),
-  }).volatile().description('执行模型，便宜模型如 deepseek-v4.1-flash-1017 / glm-5.3-flash'),
+  }).volatile().description('二级·执行模型，默认使用 a6/deepseek-v4.1-flash-1017'),
   reviewer: z.object({
     provider: z.string().default('a6'),
     model: z.string().default('kimi-k3.1-pro'),
-  }).volatile().description('验收模型，独立审查如 kimi-k3.1-pro / gpt-6.3-astra / claude-opus-5-5'),
+  }).volatile().description('三级·独立验收模型，默认使用 a6/kimi-k3.1-pro'),
   maxRounds: z.number().min(1).max(5).default(2).volatile().description('执行-验收最大轮数'),
   requireApproval: z.boolean().default(false).volatile().description('执行前是否需要人工确认计划'),
-  twoLevelMode: z.boolean().default(false).volatile().description('启用两级子代理：协调者 spawn 计划/执行/验收'),
+  forcePipeline: z.boolean().default(false).volatile().description('强制流水线：开启后根代理的每条新的真实用户消息都自动走三级流水线，无需调用前缀'),
+  forceOnSubagent: z.boolean().default(false).volatile().description('调用子代理时强制流水线：仅在根代理尝试调用 subagent/subagent_fork/subagent_* 时拦截并 armed，要求改用 plan_worker_review；普通任务不干预'),
 })
 
 const ROUNDS_MIN = 1
 const ROUNDS_MAX = 5
 const PLANNER_ATTEMPTS = 2
+/** 规划阶段硬超时：超时由本插件中止并最多重试一次，避免贵模型长时间全仓探索。 */
+const PLANNER_TIMEOUT_MS = 180000
+/** 规划阶段工具调用软预算（写进 prompt 约束 planner）。 */
+const PLANNER_MAX_TOOL_CALLS = 12
+/** 后台 job 的 kind 标识（jobs.start 使用）。 */
+const JOB_KIND = 'pwr'
+const JOB_OUTPUT_LIMIT_BYTES = 16384
 const APPROVE_LABEL = '批准并执行'
 const REJECT_LABEL = '取消'
 
@@ -65,7 +68,6 @@ const REJECT_LABEL = '取消'
  * 默认角色配置（与 Config schema 的 default 保持一致）。
  *
  * 设计取舍（质量 × 降本）：
- * - orchestrator 协调者：glm-5.4 中档模型，负责整体运营协调。可换 deepseek-v4.1-flash-1214。
  * - planner  质量优先：a6c/claude-opus-5-5 负责读码、拆解、写验收标准。可换 a6/gemini-4-argon。
  * - worker   成本优先：deepseek-v4.1-flash-1017 是最便宜档（$0.036 / $0.5 per 1M），
  *            照计划干活，返工由 reviewer 驱动。可换 glm-5.3-flash 或 deepseek-v4.1-flash-1214。
@@ -73,13 +75,13 @@ const REJECT_LABEL = '取消'
  *            （更严谨但约贵 40 倍）。
  */
 const DEFAULT_CONFIG = Object.freeze({
-  orchestrator: { provider: 'a6', model: 'glm-5.4' },
   planner: { provider: 'a6c', model: 'claude-opus-5-5' },
   worker: { provider: 'a6', model: 'deepseek-v4.1-flash-1017' },
   reviewer: { provider: 'a6', model: 'kimi-k3.1-pro' },
   maxRounds: 2,
   requireApproval: false,
-  twoLevelMode: false,
+  forcePipeline: false,
+  forceOnSubagent: false,
 })
 
 /** 规划子代理的结构化输出（裸 JSON Schema 子集，交给 startActivation 校验）。 */
@@ -87,6 +89,7 @@ const PLAN_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
+    kind: { type: 'string', enum: ['change', 'readonly', 'reply'] },
     summary: { type: 'string' },
     files_to_modify: { type: 'array', items: { type: 'string' } },
     steps: {
@@ -105,6 +108,7 @@ const PLAN_SCHEMA = {
     verify_commands: { type: 'array', items: { type: 'string' } },
     acceptance_criteria: { type: 'array', items: { type: 'string' } },
     risks: { type: 'array', items: { type: 'string' } },
+    notes: { type: 'string' },
   },
   required: ['summary', 'files_to_modify', 'steps', 'verify_commands', 'acceptance_criteria'],
 }
@@ -135,20 +139,36 @@ const REVIEW_SCHEMA = {
   required: ['verdict', 'summary', 'issues', 'checked'],
 }
 
-/** 工具结构化返回值（DSH 作者 DSL，见 schema.ts 的 ValueSchemaSpec）。 */
+/**
+ * 工具结构化返回值（DSH 作者 DSL，见 schema.ts 的 ValueSchemaSpec）。
+ * 两种形状：started（后台 job 已启动）或 completed（旧宿主无 jobs 服务时的同步回退结果）。
+ */
 const RESULT_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  properties: {
-    verdict: { type: 'string', enum: ['pass', 'fail', 'error'], required: true },
-    rounds: { type: 'integer', required: true },
-    plan_summary: { type: 'string', required: true },
-    plan: { type: 'json', required: true },
-    worker_reports: { type: 'array', items: { type: 'json' }, required: true },
-    reviews: { type: 'array', items: { type: 'json' }, required: true },
-    final_issues: { type: 'array', items: { type: 'string' } },
-    notes: { type: 'string' },
-  },
+  oneOf: [
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        kind: { type: 'string', required: true, const: 'started' },
+        jobId: { type: 'string', required: true },
+      },
+    },
+    {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        kind: { type: 'string', required: true, const: 'completed' },
+        verdict: { type: 'string', enum: ['pass', 'fail', 'error'], required: true },
+        rounds: { type: 'integer', required: true },
+        plan_summary: { type: 'string', required: true },
+        plan: { type: 'json', required: true },
+        worker_reports: { type: 'array', items: { type: 'json' }, required: true },
+        reviews: { type: 'array', items: { type: 'json' }, required: true },
+        final_issues: { type: 'array', items: { type: 'string' } },
+        notes: { type: 'string' },
+      },
+    },
+  ],
 }
 
 function clampInt(value, lo, hi) {
@@ -199,13 +219,13 @@ function readLive(value) {
 function normalizeConfig(config) {
   const raw = config && typeof config === 'object' ? config : {}
   return {
-    orchestrator: normalizeRole('orchestrator', readLive(raw.orchestrator), DEFAULT_CONFIG.orchestrator),
     planner: normalizeRole('planner', readLive(raw.planner), DEFAULT_CONFIG.planner),
     worker: normalizeRole('worker', readLive(raw.worker), DEFAULT_CONFIG.worker),
     reviewer: normalizeRole('reviewer', readLive(raw.reviewer), DEFAULT_CONFIG.reviewer),
     maxRounds: clampInt(readLive(raw.maxRounds) ?? DEFAULT_CONFIG.maxRounds, ROUNDS_MIN, ROUNDS_MAX),
     requireApproval: readLive(raw.requireApproval) === true,
-    twoLevelMode: readLive(raw.twoLevelMode) === true,
+    forcePipeline: readLive(raw.forcePipeline) === true,
+    forceOnSubagent: readLive(raw.forceOnSubagent) === true,
   }
 }
 
@@ -239,6 +259,7 @@ function childName(role, round) {
 
 function emptyResult(verdict, rounds, planSummary, plan, notes, extra = {}) {
   return {
+    kind: 'completed',
     verdict,
     rounds,
     plan_summary: planSummary,
@@ -278,7 +299,7 @@ async function runChild(ctx, spec) {
   }
 }
 
-function childSpec(ctx, { label, nickname, prompt, agentOptions, parent, signal, outputSchema, agentPreset, childId }) {
+function childSpec(ctx, { label, nickname, prompt, agentOptions, parent, signal, outputSchema }) {
   const spec = {
     provider: 'spawn',
     label,
@@ -292,13 +313,11 @@ function childSpec(ctx, { label, nickname, prompt, agentOptions, parent, signal,
   const maxDepth = ctx.subagents.resolveMaxDepth(undefined)
   if (maxDepth !== undefined) spec.maxDepth = maxDepth
   if (outputSchema !== undefined) spec.outputSchema = outputSchema
-  if (agentPreset !== undefined) spec.agentPreset = agentPreset
-  // 仅本地 spawn 后端使用：允许调用方预约 childId，在子代理启动前登记协调者状态。
-  if (childId !== undefined) spec.childId = childId
   return spec
 }
 
 function plannerPrompt(task, attempt, rejection) {
+  const budget = attempt > 1 ? Math.max(4, Math.floor(PLANNER_MAX_TOOL_CALLS / 2)) : PLANNER_MAX_TOOL_CALLS
   const lines = [
     '你是软件工程师团队里的**方案设计者**。你只做规划，不落笔改代码。',
     '',
@@ -306,20 +325,20 @@ function plannerPrompt(task, attempt, rejection) {
     task,
     '',
     '## 工作要求',
-    '1. 先用只读工具亲自确认现状：列目录、读相关文件、看 git status / git diff，不要凭想象写方案。',
+    `1. 只读预算：最多 ${budget} 次工具调用，用完立即提交。只允许读任务里点名的文件/目录，以及 \`git status --short\`、\`git diff --stat\` 这类概览命令；禁止 Get-ChildItem -Recurse、全仓 rg/grep、遍历 node_modules 或 .git。任务没点名文件时，最多看一眼项目根目录一层列表，拿不准的写进 risks。`,
     '2. 方案必须可机械执行：每一步写清动作、目标文件、具体改动点。',
-    '3. files_to_modify 只列真正要改的文件（相对路径）；确需新增文件也写进去。',
-    '4. verify_commands 给出可复制执行的验证命令（构建、测试、lint、类型检查，按本项目实际工具链）。',
-    '5. acceptance_criteria 逐条可判定（能被 reviewer 用命令或读码核实）。',
+    '3. files_to_modify 只列真正要改的文件（相对路径）；确需新增文件也写进去；只读/答复类任务可为空数组。',
+    '4. verify_commands 给出可复制执行的验证命令（构建、测试、lint、类型检查，按本项目实际工具链）；纯答复任务可为空数组，但此时 notes 必须非空。',
+    '5. acceptance_criteria 逐条可判定（能被 reviewer 用命令或读码核实）；没有可验证内容时给空数组。',
     '6. 说明主要风险。方案尽量小：只解决任务本身，不做无关重构。',
     '7. 不要修改任何文件。',
+    '8. 用 kind 标明任务类型：change=需要改代码/文档；readonly=只读验证或调查；reply=只需口头答复（如「收到」），此时 steps 仍至少给一条「直接回复」。',
     '',
-    '## 输出',
-    '最后必须调用 structured_output 工具提交：',
-    'summary / files_to_modify / steps / verify_commands / acceptance_criteria / risks。',
+    '## 输出（必须调用 structured_output 工具一次提交，不要只用文字回答）',
+    '示例：{"kind":"change","summary":"…","files_to_modify":["a.js"],"steps":[{"action":"edit","file":"a.js","detail":"…"}],"verify_commands":["npm test"],"acceptance_criteria":["…"],"risks":["…"],"notes":""}',
   ]
   if (attempt > 1) {
-    lines.push('', '## 上次提交未通过校验', rejection, '请重新读码后完整重交。')
+    lines.push('', '## 上次提交未通过', rejection, '请直接调用 structured_output 提交完整 JSON，不要继续探索。')
   }
   return lines.join('\n')
 }
@@ -328,12 +347,48 @@ function validatePlan(plan) {
   const problems = []
   if (plan === null || typeof plan !== 'object') problems.push('structured 不是对象')
   else {
-    if (asArrayOfString(plan.files_to_modify).length === 0) problems.push('files_to_modify 为空')
-    if (!Array.isArray(plan.steps) || plan.steps.length === 0) problems.push('steps 为空')
-    if (asArrayOfString(plan.verify_commands).length === 0) problems.push('verify_commands 为空')
+    const kind = typeof plan.kind === 'string' && plan.kind !== '' ? plan.kind : 'change'
+    if (!['change', 'readonly', 'reply'].includes(kind)) problems.push(`kind 取值非法：${kind}`)
     if (nonEmpty(plan.summary) === undefined) problems.push('summary 为空')
+    if (!Array.isArray(plan.steps) || plan.steps.length === 0) problems.push('steps 为空')
+    if (kind === 'change' && asArrayOfString(plan.files_to_modify).length === 0) problems.push('kind=change 但 files_to_modify 为空')
+    if (asArrayOfString(plan.verify_commands).length === 0 && nonEmpty(plan.notes) === undefined) {
+      problems.push('verify_commands 为空时必须用 notes 说明验证方式或原因')
+    }
   }
   return problems
+}
+
+/** 当前已配置的 LLM provider id 列表，用于失败提示里给出可切换项。 */
+function providerIds(ctx) {
+  try {
+    const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+    const list = llm?.listProviders?.() ?? []
+    return list.map(provider => provider?.id).filter(id => typeof id === 'string' && id !== '')
+  } catch {
+    return []
+  }
+}
+
+function routeNote(ctx, role, roleCfg) {
+  const ids = providerIds(ctx)
+  return `当前路由 ${roleCfg?.provider}/${roleCfg?.model}（角色 ${role}）；可用 provider：${ids.length > 0 ? ids.join('、') : '（无法列举）'}`
+}
+
+/**
+ * 归类上游失败，决定是否重试。
+ * - 402/余额不足：不重试，立即失败；
+ * - 流空闲超时/调用超时：planner 与 reviewer 各可重试一次，worker 不自动重放（可能已改了一半文件）；
+ * - 图片超预算：不重试，透传原始诊断。
+ */
+function classifyFailure(role, info) {
+  const raw = `${info?.diagnostic ?? ''}\n${info?.output ?? ''}`
+  const text = raw.toLowerCase()
+  if (/402|insufficient[ _-]?balance|quota/.test(text)) return { kind: 'quota', label: '402/余额不足', raw, retryable: false }
+  if (/stream idle timeout|idle timeout/.test(text)) return { kind: 'stream-idle', label: '模型流空闲超时', raw, retryable: role !== 'worker' }
+  if (/image budget|images exceed|exceed[s]? the .*image/.test(text)) return { kind: 'image-budget', label: '图片超出路由预算', raw, retryable: false }
+  if (/timeout|timed out|etimedout/.test(text)) return { kind: 'timeout', label: '调用超时', raw, retryable: role !== 'worker' }
+  return { kind: 'other', label: info?.stopReason ?? 'error', raw, retryable: false }
 }
 
 function workerPrompt(task, planJson, issues) {
@@ -406,7 +461,7 @@ function reviewerPrompt(task, planJson, workerReport) {
 async function askPlanApproval(ctx, parent, signal, planSummary, planJson) {
   const service = ctx.get('userQuestions')
   if (service === undefined || typeof service.ask !== 'function') {
-    return { approved: true, note: 'requireApproval 已开启，但 userQuestions 服务不可用，已自动放行' }
+    return { approved: false, note: 'requireApproval 已开启，但 userQuestions 服务不可用；按未批准处理' }
   }
   try {
     const answer = await service.ask({
@@ -427,7 +482,7 @@ async function askPlanApproval(ctx, parent, signal, planSummary, planJson) {
     const selected = Array.isArray(item?.selected) ? item.selected : []
     if (selected.includes(APPROVE_LABEL)) return { approved: true, note: '用户已批准计划' }
     if (selected.length === 0 && nonEmpty(item?.custom) === undefined) {
-      return { approved: true, note: '用户未作答（已跳过），按默认继续' }
+      return { approved: false, note: '用户未作答（已跳过）；按未批准处理，不进入执行' }
     }
     return {
       approved: false,
@@ -435,19 +490,26 @@ async function askPlanApproval(ctx, parent, signal, planSummary, planJson) {
     }
   } catch (error) {
     return {
-      approved: true,
-      note: `requireApproval 确认失败（${error?.code ?? error?.message ?? 'unknown'}），已自动放行`,
+      approved: false,
+      note: `requireApproval 确认失败（${error?.code ?? error?.message ?? 'unknown'}）；按未批准处理`,
     }
   }
 }
 
-function renderResult(args, value) {
+/** 把一次流水线终态结果渲染成给根代理看的紧凑文本（也是后台 job 的 result 正文）。 */
+function renderCompletedText(value) {
   const lines = [`verdict=${value.verdict} 轮数=${value.rounds}`]
   if (value.plan_summary) lines.push(`规划摘要：${clip(value.plan_summary, 400)}`)
+  const planKind = typeof value?.plan?.kind === 'string' ? value.plan.kind : undefined
+  if (planKind) lines.push(`任务类型：${planKind}`)
+  const filesToModify = asArrayOfString(value?.plan?.files_to_modify)
+  if (filesToModify.length > 0) lines.push(`计划改动文件：${filesToModify.join('、')}`)
   const workerReports = Array.isArray(value.worker_reports) ? value.worker_reports : []
   for (const report of workerReports) {
     const round = report?.round ?? '?'
     lines.push(`· 第 ${round} 轮执行：${clip(report?.summary ?? '(无摘要)', 200)}`)
+    const changed = asArrayOfString(report?.files_changed)
+    if (changed.length > 0) lines.push(`  改动：${changed.join('、')}`)
   }
   const reviews = Array.isArray(value.reviews) ? value.reviews : []
   for (const review of reviews) {
@@ -460,183 +522,336 @@ function renderResult(args, value) {
   }
   const finalIssues = asArrayOfString(value.final_issues)
   if (finalIssues.length > 0) lines.push(`未解决：${finalIssues.map(issue => clip(issue, 160)).join('；')}`)
-  if (value.notes) lines.push(`备注：${clip(value.notes, 400)}`)
-  return [{ type: 'text', text: lines.join('\n') }]
+  if (value.notes) lines.push(`备注：${clip(value.notes, 600)}`)
+  return lines.join('\n')
 }
 
-/** 角色预设 id：与 presets/pwr-*.patch.yml 里的 config.id 一致。 */
-const ROLE_PRESETS = Object.freeze({
-  planner: 'pwr-planner',
-  worker: 'pwr-worker',
-  reviewer: 'pwr-reviewer',
-})
+function renderResult(args, value) {
+  if (value && value.kind === 'started') {
+    const jobId = value.jobId
+    const lines = [
+      `已启动后台流水线 jobId=${jobId}（规划 → 执行 → 验收在后台运行，本调用已返回）。`,
+      '- 不要再次调用 plan_worker_review，也不要自己动手改文件或代替 worker/reviewer。',
+      `- 等待完成通知（完成后会自动唤醒），或调用 job_output({ job_id: "${jobId}", wait: true }) 取最终 verdict 与报告；job_list 可看进度。`,
+      '- 用户要求停止时用 job_kill({ job_id: jobId, reason: "…" })。',
+      '- verdict=pass 才可向用户交付；fail/error 时如实汇报 final_issues 与备注。',
+    ]
+    return [{ type: 'text', text: lines.join('\n') }]
+  }
+  return [{ type: 'text', text: renderCompletedText(value) }]
+}
 
-/**
- * 两级模式下正在运行的协调者子代理：key = 协调者 childId。
- * executeTwoLevel 在 startActivation 之前登记；协调者在自己的回合里调用
- * plan_worker_review 时据此识别身份并直接运行 executePipeline。
- * 协调者结束后在 finally 中删除，其他子代理始终走根代理限制。
- */
-const activeOrchestrators = new Map()
+// ───────────────────────── 三级模型设置：持久化与 RPC ─────────────────────────
 
-/**
- * 查询宿主预设注册表：只有已注册且未损坏的角色预设才会显式传入子代理。
- * 预设服务缺失（精简 profile / 单元测试）时返回 undefined，子代理继承父代理组合。
- */
-async function resolveRolePreset(ctx, id) {
+const ROLE_KEYS = ['planner', 'worker', 'reviewer']
+const RPC_ENDPOINTS = ['plan-worker-review/state', 'plan-worker-review/save', 'plan-worker-review/reset']
+
+function defaultSettingsPath() {
+  if (nonEmpty(process.env.DSH_PLAN_WORKER_REVIEW_SETTINGS)) return process.env.DSH_PLAN_WORKER_REVIEW_SETTINGS
+  const profileDir = nonEmpty(process.env.DSH_PROFILE_DIR)
+    || path.join(os.homedir(), '.dsh', 'profiles', nonEmpty(process.env.DSH_PROFILE) ?? 'desktop')
+  return path.join(profileDir, 'plan-worker-review.settings.json')
+}
+
+/** 只接受三个角色各自的 provider/model 两个非空字符串，忽略未知字段。 */
+function sanitizeOverrides(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const role of ROLE_KEYS) {
+    const value = raw[role]
+    if (!value || typeof value !== 'object') continue
+    const provider = nonEmpty(value.provider)
+    const model = nonEmpty(value.model)
+    if (provider !== undefined && model !== undefined && provider.length <= 200 && model.length <= 200) {
+      out[role] = { provider, model }
+    }
+  }
+  if (typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds)) {
+    out.maxRounds = clampInt(raw.maxRounds, ROUNDS_MIN, ROUNDS_MAX)
+  }
+  if (typeof raw.requireApproval === 'boolean') out.requireApproval = raw.requireApproval
+  if (typeof raw.forcePipeline === 'boolean') out.forcePipeline = raw.forcePipeline
+  if (typeof raw.forceOnSubagent === 'boolean') out.forceOnSubagent = raw.forceOnSubagent
+  return out
+}
+
+function loadOverrides(file) {
   try {
-    const registry = ctx.get('agentPresets')
-    if (!registry || typeof registry.list !== 'function') return undefined
-    const presets = await registry.list()
-    if (!Array.isArray(presets)) return undefined
-    const row = presets.find(item => item?.id === id)
-    return row !== undefined && row.broken === undefined ? id : undefined
+    if (!existsSync(file)) return {}
+    return sanitizeOverrides(JSON.parse(readFileSync(file, 'utf8')))
   } catch {
-    return undefined
+    return {}
   }
 }
 
-/** 协调者子代理的提示词：只做复杂度判断、调用流水线工具与汇总。 */
-function orchestratorPrompt(task, maxRounds) {
-  return [
-    '你是两级子代理架构中的**协调者（orchestrator）**：只负责判断、调度与汇总，不亲自替 planner 设计、不替 worker 改代码、不替 reviewer 验收。',
-    '',
-    '## 原始任务',
-    task,
-    '',
-    '## 调度规则',
-    '1. 无论任务看起来多简单，你都必须实际调用 plan_worker_review 工具一次：task 传下面的原始任务完整原文（不要改写、不要删约束），max_rounds 传 ' + maxRounds + '。不要自己动手修改文件、不要自己直接完成任务、不要只口头说“我会调用”。',
-    '2. plan_worker_review 只调用一次。不要使用 subagent / subagent_fork / workflow / edit / write 等工具自己干活或另行派生子代理。',
-    '3. 工具会同步返回结构化结果（verdict、rounds、plan_summary、plan、worker_reports、reviews、final_issues、notes）。',
-    '4. 工具返回后，用简短中文向父代理汇总：最终 verdict 与轮数、方案要点、实际改动、仍未解决的问题（若有）。verdict 不是 pass 时如实说明，不粉饰。',
-    '5. 不要伪造工具结果，不要绕过验收结论。',
-  ].join('\n')
+function fileStamp(file) {
+  try {
+    const st = statSync(file)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return ''
+  }
+}
+
+function persistOverrides(file, overrides) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  const temp = `${file}.tmp-${process.pid}`
+  writeFileSync(temp, `${JSON.stringify({ version: 1, ...overrides }, null, 2)}\n`, 'utf8')
+  renameSync(temp, file)
+}
+
+function mergeConfig(base, overrides) {
+  return {
+    planner: overrides.planner ?? base.planner,
+    worker: overrides.worker ?? base.worker,
+    reviewer: overrides.reviewer ?? base.reviewer,
+    maxRounds: overrides.maxRounds ?? base.maxRounds,
+    requireApproval: overrides.requireApproval ?? base.requireApproval,
+    forcePipeline: overrides.forcePipeline ?? base.forcePipeline,
+    forceOnSubagent: overrides.forceOnSubagent ?? base.forceOnSubagent,
+  }
+}
+
+/** 读取宿主已配置的 LLM provider 与模型目录，供标签页下拉选择。 */
+async function catalogFor(ctx) {
+  const llm = typeof ctx.get === 'function' ? ctx.get('llm') : undefined
+  if (!llm || typeof llm.listProviders !== 'function') return []
+  let providers = []
+  try {
+    providers = llm.listProviders() ?? []
+  } catch {
+    return []
+  }
+  const rows = await Promise.all(providers.map(async provider => {
+    if (!provider || typeof provider.id !== 'string') return null
+    let models = []
+    try {
+      const listed = typeof llm.listModels === 'function' ? await llm.listModels(provider.id) : []
+      models = (Array.isArray(listed) ? listed : [])
+        .filter(model => model && typeof model.id === 'string' && model.id.length > 0)
+        .map(model => ({ id: model.id, name: typeof model.name === 'string' && model.name ? model.name : model.id }))
+        .filter((model, index, all) => all.findIndex(other => other.id === model.id) === index)
+    } catch {
+      models = []
+    }
+    return { id: provider.id, name: typeof provider.name === 'string' && provider.name ? provider.name : provider.id, models }
+  }))
+  return rows.filter(Boolean)
+}
+
+function createRpcFetchHandler(handle, endpoint) {
+  return async request => {
+    // 这是 connection.fetch 的精确路由：Host 已在分派前完成认证与 owner 校验，
+    // 不再对重建后的 Request 二次 admit（该请求不携带浏览器原始凭据）。
+    if (request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
+      return new Response('Expected application/json.', { status: 415 })
+    }
+    let message
+    try {
+      message = await request.json()
+    } catch {
+      return new Response('Invalid JSON.', { status: 400 })
+    }
+    if (!message || typeof message !== 'object' || Array.isArray(message)
+      || Object.keys(message).some(key => !['type', 'rpcId', 'method', 'payload'].includes(key))
+      || message.type !== 'client-request' || typeof message.rpcId !== 'string' || !message.rpcId
+      || message.method !== endpoint || !Object.hasOwn(message, 'payload')) {
+      return new Response('Invalid RPC envelope.', { status: 400 })
+    }
+    const result = await handle(endpoint, message.payload)
+    return new Response(JSON.stringify({ type: 'server-response', rpcId: message.rpcId, result }), {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    })
+  }
 }
 
 /**
- * 两级子代理模式入口（twoLevelMode = true，由根代理调用 plan_worker_review 触发）。
- * 根代理(depth 0) → 协调者(depth 1) → planner/worker/reviewer(depth 2)。
- * 协调者在本函数返回前一直存活，它在回合内调用同一工具时走 execute() 的
- * activeOrchestrators 分支，以协调者为 parent 直接执行三段式流水线。
+ * 识别「明确要求走三级流水线」的用户消息。只认句首的动作指令，普通问答、
+ * 对插件行为的吐槽（例如「为什么没调用」「让三级代理强制调用」）不触发。
  */
-async function executeTwoLevel(ctx, parent, task, maxRounds, signal, liveCfg) {
-  const maxDepth = ctx.subagents.resolveMaxDepth(undefined)
-  if (maxDepth !== undefined && maxDepth < 2) {
-    const message = `两级模式需要宿主 @deepseek-ai/dsh-subagent 的 config.maxDepth >= 2（当前 ${maxDepth}）：根代理(0) → 协调者(1) → planner/worker/reviewer(2)。请在 profile 配置中调大 subagent 实例的 maxDepth，或关闭 twoLevelMode。`
-    return emptyResult('error', 0, '', {}, message, { finalIssues: [message] })
-  }
-
-  const childId = randomUUID()
-  const state = {
-    maxRounds,
-    pipelineStarted: false,
-    pipelineResult: undefined,
-  }
-  const notes = []
-  let activation
-  let disposed = false
-  activeOrchestrators.set(childId, state)
-  try {
-    activation = await ctx.subagents.startActivation(
-      childSpec(ctx, {
-        label: '协调者',
-        nickname: childName('orchestrator', 0),
-        prompt: orchestratorPrompt(task, maxRounds),
-        agentOptions: liveCfg.orchestrator,
-        parent,
-        signal,
-        childId,
-      }),
-    )
-    let result
-    try {
-      result = await activation.result
-    } finally {
-      disposed = true
-      try {
-        await activation.dispose()
-      } catch {
-        // dispose 失败不影响已取得的结果，交给宿主回收。
-      }
-    }
-    const stopReason = result?.stopReason ?? 'error'
-    const output = blocksToText(result?.output)
-    const diagnostic = typeof result?.diagnostic === 'string' ? result.diagnostic : undefined
-
-    // 协调者实际跑完了三段式流水线：以流水线结构化结果为准，附带协调者汇总。
-    if (state.pipelineResult !== undefined) {
-      const summary = clip(output, 500)
-      const pipelineNotes = state.pipelineResult.notes ?? ''
-      return {
-        ...state.pipelineResult,
-        notes: [pipelineNotes, ...(summary ? [`协调者汇总：${summary}`] : [])].filter(Boolean).join('\n'),
-      }
-    }
-
-    if (stopReason !== 'completed') {
-      notes.push(`协调者异常结束（${stopReason}${diagnostic ? `：${diagnostic}` : ''}）`)
-      return emptyResult('error', 0, '', {}, notes.join('\n'), {
-        finalIssues: [`协调者异常结束：${stopReason}`],
-      })
-    }
-
-    // 协调者未调用流水线就自行结束：不能当作已验收的 pass，必须如实报 error。
-    notes.push('协调者未调用 plan_worker_review（自行完成了工作或判定任务过简），三段式流水线未执行，结果未经独立验收')
-    if (output) notes.push(`协调者回复：${clip(output, 600)}`)
-    return emptyResult('error', 0, '', {}, notes.join('\n'), {
-      finalIssues: ['协调者绕过了 plan_worker_review 流水线，未经过 worker 与独立 reviewer 验收'],
-    })
-  } catch (error) {
-    if (state.pipelineResult !== undefined) return state.pipelineResult
-    if (activation !== undefined && !disposed) {
-      disposed = true
-      try {
-        await activation.dispose()
-      } catch {
-        // 已经进入错误路径，回收失败不覆盖原始错误。
-      }
-    }
-    const aborted = signal?.aborted === true
-    notes.push(
-      aborted
-        ? '两级流水线被取消（exec.signal aborted）'
-        : `两级流水线异常：${error?.message ?? String(error)}`,
-    )
-    return emptyResult('error', 0, '', {}, notes.join('\n'), {
-      finalIssues: [aborted ? '调用被取消' : String(error?.message ?? error)],
-    })
-  } finally {
-    activeOrchestrators.delete(childId)
-  }
+function normalizeTriggerText(text) {
+  return String(text ?? '').normalize('NFKC').toLowerCase().replace(/[\s\u3000·•・._\-—–:：,，、。.!！?？"'“”‘’()（）\[\]【】`~]/g, '')
 }
-export function apply(ctx, config = {}) {
-  const cfg = normalizeConfig(config)
 
-  // 从 volatile config 读取实时值（设置界面修改后立即生效）：
-  // 每次调用都重新读取并解包句柄，而不是缓存 apply 时的快照。
-  const getConfig = () => {
+export function isPipelineInvocationTrigger(text) {
+  const value = normalizeTriggerText(text)
+  if (!value) return false
+  if (/^(?:请|现在|立刻|马上|直接|继续|务必|必须|只)*(?:调用|启动|运行|执行|使用|用|走)(?:一下)?(?:tools)?planwork(?:er)?review/.test(value)) return true
+  if (/^(?:请|现在|立刻|马上|直接|继续|务必|必须|只)*(?:调用|启动|运行|执行|使用|走)(?:一下)?三级(?:代理|模型|流水线)/.test(value)) return true
+  return false
+}
+
+function actualUserMessageText(event) {
+  if (!event || event.type !== 'user/message') return undefined
+  const data = event.data
+  if (!data || (data.role !== undefined && data.role !== 'user') || data.source?.kind !== 'user') return undefined
+  const content = data.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : '')).join('\n')
+}
+
+function isRootAgent(agent) {
+  const session = agent?.session
+  if (!session) return false
+  if (session.origin === 'subagent' || session.header?.origin === 'subagent') return false
+  return (session.header?.delegationDepth ?? 0) === 0
+}
+
+function agentRunState(agent) {
+  const status = agent?.status
+  if (typeof status === 'string') return status
+  return status?.kind ?? status?.state
+}
+
+function isSubagentDelegationTool(name) {
+  return typeof name === 'string' && (name === 'subagent' || name.startsWith('subagent_'))
+}
+
+export function apply(ctx, config = {}) {
+  const readBase = () => {
     const current = ctx.fiber?.effectiveConfig
     if (current && typeof current === 'object') return normalizeConfig(current)
     return normalizeConfig(config)
+  }
+  const settingsFile = defaultSettingsPath()
+  let overrides = loadOverrides(settingsFile)
+  let overridesStamp = fileStamp(settingsFile)
+
+  // 每次调用都读取 volatile 配置并叠加标签页保存的值；保存后下一次调用立即生效。
+  // 设置文件被外部修改（手工编辑或另一次保存）时按 mtime/size 重新读取，避免用旧的缓存配置。
+  const getConfig = () => {
+    const stamp = fileStamp(settingsFile)
+    if (stamp !== overridesStamp) {
+      overrides = loadOverrides(settingsFile)
+      overridesStamp = stamp
+    }
+    return mergeConfig(readBase(), overrides)
+  }
+  const forcedInvocation = new Map()
+  /** 每个根代理当前在跑的后台流水线（agentId → { jobId, controller, finished }）。 */
+  const activeJobs = new Map()
+  const releaseInactiveArmed = (cfg) => {
+    for (const [agentId, armed] of forcedInvocation) {
+      if (armed.trigger === 'forcePipeline' && !cfg.forcePipeline) forcedInvocation.delete(agentId)
+      else if (armed.trigger === 'subagent' && !cfg.forceOnSubagent) forcedInvocation.delete(agentId)
+    }
+  }
+  const armedNotice = (agent) => {
+    const armed = agent ? forcedInvocation.get(agent.id) : undefined
+    if (!armed) return undefined
+    const source = String(armed.source ?? '').replace(/\s+/g, ' ').trim().slice(0, 180)
+    const origin = armed.trigger === 'subagent'
+      ? '已启用调用子代理时强制流水线，请改用 plan_worker_review'
+      : armed.trigger === 'forcePipeline'
+        ? '「强制流水线」已开启，当前回合的每条真实用户消息都必须交由三级流水线处理'
+        : '用户已明确要求启动三级流水线'
+    const quote = source ? `（用户原话：「${source}」）` : ''
+    return `宿主硬性拦截：${origin}${quote}。在当前回合，你必须先调用 plan_worker_review 完成用户请求，不能用 ${armed.attempted ?? '其它工具'} 自行开工、改代码或绕过。PTC 中请直接执行：const r = await tools.plan_worker_review({ task: '把用户请求整理为自包含任务：目标、涉及文件、约束、验收标准', max_rounds: 2 }); inspect(r); 完成后由流水线里的规划、执行、验收子代理干活；只有它返回后才可继续其它工具。`
+  }
+
+  const snapshot = async () => ({
+    settings: getConfig(),
+    defaults: readBase(),
+    catalog: await catalogFor(ctx),
+    customized: Object.keys(overrides).length > 0,
+  })
+
+  const handleRpc = async (endpoint, payload) => {
+    try {
+      if (endpoint === 'plan-worker-review/state') return { ok: true, value: await snapshot() }
+      if (endpoint === 'plan-worker-review/reset') {
+        try {
+          if (existsSync(settingsFile)) unlinkSync(settingsFile)
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+        }
+        overrides = {}
+        overridesStamp = fileStamp(settingsFile)
+        releaseInactiveArmed(getConfig())
+        return { ok: true, value: await snapshot() }
+      }
+      if (endpoint === 'plan-worker-review/save') {
+        const input = payload && typeof payload === 'object' && payload.settings && typeof payload.settings === 'object'
+          ? payload.settings
+          : undefined
+        if (!input) throw new Error('缺少要保存的 settings')
+        for (const role of ROLE_KEYS) {
+          const value = input[role]
+          if (!value || nonEmpty(value.provider) === undefined || nonEmpty(value.model) === undefined) {
+            throw new Error(`角色 ${role} 必须同时选择 provider 与 model`)
+          }
+        }
+        const base = readBase()
+        const next = sanitizeOverrides({
+          planner: input.planner,
+          worker: input.worker,
+          reviewer: input.reviewer,
+          maxRounds: input.maxRounds ?? base.maxRounds,
+          requireApproval: input.requireApproval ?? base.requireApproval,
+          forcePipeline: input.forcePipeline ?? base.forcePipeline,
+          forceOnSubagent: input.forceOnSubagent ?? base.forceOnSubagent,
+        })
+        persistOverrides(settingsFile, next)
+        overrides = next
+        overridesStamp = fileStamp(settingsFile)
+        releaseInactiveArmed(getConfig())
+        return { ok: true, value: await snapshot() }
+      }
+      return { ok: false, error: { code: 'plan-worker-review/not-found', message: `未知接口：${endpoint}` } }
+    } catch (error) {
+      return { ok: false, error: { code: 'plan-worker-review/failed', message: error?.message ?? String(error) } }
+    }
+  }
+
+  const connection = typeof ctx.get === 'function' ? ctx.get('connection') : undefined
+  if (connection?.fetch?.register) {
+    const removers = RPC_ENDPOINTS.map(endpoint => connection.fetch.register({
+      path: `/api/${endpoint}`,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: createRpcFetchHandler(handleRpc, endpoint),
+    }))
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(() => () => {
+        for (const remove of removers) {
+          try {
+            remove?.()
+          } catch {
+            // 卸载阶段单个路由清理失败不阻塞其它清理。
+          }
+        }
+      })
+    }
   }
 
   const tool = defineTool({
     name: 'plan_worker_review',
     description: [
       '受控三段式流水线：贵模型规划（读码出方案 + 验收标准）→ 便宜模型执行（照方案改代码）→ 独立模型验收（只读核对 diff、跑验证命令，必要时打回返工）。',
+      '本工具调用后立即返回 jobId，流水线在后台 job 中运行（不占用本次 tool call）；完成后宿主会发完成通知并唤醒，或主动用 job_output({ job_id, wait: true }) 取最终 verdict 与报告，job_list 看进度，job_kill 取消。',
       '适合中等以上复杂度的代码或文档任务：跨多文件改动、有明确验收标准、值得先想清楚再动手。',
       '简单任务（单文件小改、一次性问答、纯解释）不要用它：它要串三次模型调用，慢且贵。',
-      '单级模式下只有根代理能调用；两级模式（twoLevelMode）下由根代理启动的协调者子代理内部调用，其他子代理调用会被拒绝。',
+      '只有根代理能调用，子代理内的嵌套调用会被拒绝。三个角色的模型在会话顶部「三级模型」标签页中设置，保存后下一次调用立即生效。',
+      '启动后不要再次调用本工具，也不要自己动手改文件或代替 worker/reviewer；等流水线结束拿到 verdict：pass 才可交付，fail/error 如实汇报 final_issues。',
+      '强制路由：当用户消息以「调用 PLAN · WORK · REVIEW」「调用 plan_worker_review」或「调用三级模型/三级代理」等明确指令开头，或已在「三级模型」标签页开启「强制流水线」时，根代理必须直接调用本工具（PTC 中是 tools.plan_worker_review），不得先运行 pwsh、读写文件、脚本或其它工具自行开工；宿主会硬性拦截其它工具。',
+      '调用子代理时强制流水线：第二个开关「调用子代理时强制流水线」（forceOnSubagent，默认关闭）开启时，正常任务不干预；根代理一旦尝试调用 subagent、subagent_fork 或任意 subagent_* 工具，宿主 guard 会硬性拦截并返回「已启用调用子代理时强制流水线，请改用 plan_worker_review」，此后该回合其它普通工具也被拦，直到实际调用 plan_worker_review 或回合结束。forcePipeline=true 时直接强制优先，无需等待子代理调用。',
     ].join('\n'),
+    guidance: {
+      section: 'tool:plan_worker_review:forced-routing',
+      order: 'TOOL_SUBAGENT',
+      text: '【三级模型强制路由】当用户在「三级模型」标签页开启「强制流水线」时，根代理收到的每条新的真实用户消息都必须交给 plan_worker_review：把用户请求整理成自包含的 task，并直接调用 plan_worker_review（PTC 中为 await tools.plan_worker_review({ task, max_rounds })，再 inspect 结果）。「调用子代理时强制流水线」（forceOnSubagent，默认关闭）开启时，正常任务不干预；根代理一旦尝试调用 subagent、subagent_fork 或任意 subagent_* 工具，宿主 guard 会硬性拦截并返回「已启用调用子代理时强制流水线，请改用 plan_worker_review」，此后该回合其它普通工具也被拦，直到实际调用 plan_worker_review 或回合结束。两个开关同时开启时，forcePipeline=true 的直接强制优先，无需等待子代理调用。未开启直接强制时，用户以「调用 PLAN · WORK · REVIEW」「调用 plan_worker_review」「调用三级模型/三级代理/三级流水线」等指令开头也同样强制。在此之前不得使用 pwsh、read、edit、写脚本或其它工具自行完成任务；宿主 guard 会拒绝并返回明确原因。调用后立即返回 jobId、流水线在后台运行：不要重复调用，也不要自己改文件；等待完成通知或调用 job_output({ job_id, wait: true }) 取最终 verdict 与报告，再向用户汇报或继续其它工作。',
+    },
     parameters: {
       task: {
         type: 'string',
         required: true,
-        description: '要完成的任务描述。写清目标、涉及文件/模块、约束与验收期望；planner 会自己去读代码确认现状。',
+        description: '要完成的任务描述。写清目标、涉及文件/模块、约束与验收期望；planner 会自己去读代码确认现状（只读、有工具调用预算）。',
       },
       max_rounds: {
         type: 'number',
-        description: `执行-验收最多几轮，1..${ROUNDS_MAX}，缺省用 config.maxRounds（当前 ${cfg.maxRounds}）。验收通过即提前结束。`,
+        description: `执行-验收最多几轮，1..${ROUNDS_MAX}，缺省用当前设置（${getConfig().maxRounds}）。验收通过即提前结束。`,
       },
     },
     output: {
@@ -647,28 +862,8 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const parent = exec.agent
       if (!parent) throw new Error('plan_worker_review requires a calling agent')
-      const signal = exec.signal
+      forcedInvocation.delete(parent.id)
       const liveCfg = getConfig()
-
-      // 两级模式：正在运行的协调者调用本工具 → 由它作为父代理直接执行三段式（不再递归进入两级）
-      const orchestratorState = activeOrchestrators.get(parent.id)
-      if (orchestratorState !== undefined) {
-        const task = nonEmpty(args?.task)
-        if (task === undefined) throw new Error('plan_worker_review: task 必须是非空字符串')
-        if (orchestratorState.pipelineStarted) {
-          if (orchestratorState.pipelineResult !== undefined) return orchestratorState.pipelineResult
-          throw new Error('协调者已发起流水线，禁止并发重复调用 plan_worker_review')
-        }
-        const rounds = Math.min(
-          orchestratorState.maxRounds,
-          clampInt(args?.max_rounds ?? orchestratorState.maxRounds, ROUNDS_MIN, ROUNDS_MAX),
-        )
-        orchestratorState.pipelineStarted = true
-        const result = await executePipeline(ctx, parent, task, rounds, signal, liveCfg)
-        orchestratorState.pipelineResult = result
-        return result
-      }
-
       let root
       try {
         root = ctx.subagents.rootOf(parent)
@@ -682,65 +877,239 @@ export function apply(ctx, config = {}) {
       if (task === undefined) throw new Error('plan_worker_review: task 必须是非空字符串')
       const maxRounds = clampInt(args?.max_rounds ?? liveCfg.maxRounds, ROUNDS_MIN, ROUNDS_MAX)
 
-      // 两级子代理模式：先 spawn 协调者，由协调者调用本工具（路由到 executePipeline）再 spawn 三个角色
-      if (liveCfg.twoLevelMode && liveCfg.orchestrator) {
-        return await executeTwoLevel(ctx, parent, task, maxRounds, signal, liveCfg)
+      const jobs = typeof ctx.get === 'function' ? ctx.get('jobs') : undefined
+      if (jobs === undefined || typeof jobs.start !== 'function') {
+        // 旧宿主无 jobs 服务：退回同步执行（会占住本次 tool call）。
+        return await executePipeline(ctx, parent, task, maxRounds, exec.signal, liveCfg, { onProgress: () => {} })
       }
 
-      return await executePipeline(ctx, parent, task, maxRounds, signal, liveCfg)
+      // 同一个根代理同一时间只保留一条在跑：重复调用直接返回已有 jobId，避免叠跑。
+      const existing = activeJobs.get(parent.id)
+      if (existing !== undefined && !existing.finished) {
+        return { kind: 'started', jobId: existing.jobId }
+      }
+
+      const controller = new AbortController()
+      const entry = { jobId: undefined, controller, finished: false }
+      const toolCall = typeof exec.callId === 'string' && exec.callId !== ''
+        ? { callId: exec.callId, rootCallId: typeof exec.rootCallId === 'string' && exec.rootCallId !== '' ? exec.rootCallId : exec.callId }
+        : undefined
+      let jobId
+      try {
+        jobId = jobs.start({
+          kind: JOB_KIND,
+          label: `三级流水线：${clip(task, 60)}`,
+          owner: parent.id,
+          ...(toolCall === undefined ? {} : { toolCall }),
+          outputLimitBytes: JOB_OUTPUT_LIMIT_BYTES,
+          run: (job) => {
+            const onProgress = (line) => {
+              try {
+                job.updateProgress(line)
+              } catch {
+                // 进度只是展示，写入失败不影响流水线。
+              }
+            }
+            const settle = (result) => {
+              entry.finished = true
+              if (activeJobs.get(parent.id) === entry) activeJobs.delete(parent.id)
+              return {
+                status: 'completed',
+                detail: `verdict=${result.verdict} 轮数=${result.rounds}`,
+                result: renderCompletedText(result),
+              }
+            }
+            const fail = (error) => {
+              entry.finished = true
+              if (activeJobs.get(parent.id) === entry) activeJobs.delete(parent.id)
+              return {
+                status: 'failed',
+                detail: clip(String(error?.message ?? error), 300),
+              }
+            }
+            // 后台运行：executePipeline 自己兜住所有异常并返回结构化结果（含 aborted → verdict=error）。
+            const done = executePipeline(ctx, parent, task, maxRounds, controller.signal, liveCfg, { onProgress })
+              .then(settle, fail)
+            return {
+              cancel: (reason) => {
+                try {
+                  controller.abort(reason ?? '用户取消了三级流水线')
+                } catch {
+                  // abort 幂等。
+                }
+              },
+              done,
+            }
+          },
+        })
+      } catch (error) {
+        throw new Error(`plan_worker_review 启动后台 job 失败：${error?.message ?? String(error)}`)
+      }
+      entry.jobId = jobId
+      activeJobs.set(parent.id, entry)
+      return { kind: 'started', jobId }
     },
   })
 
   ctx.tools.register(tool)
+
+  // 确定性强制路由：明确触发后，根代理在真正调用流水线前只能发起 run_code，
+  // 且 run_code 必须引用 tools.plan_worker_review；其它顶层或嵌套工具调用均被拒绝。
+  if (typeof ctx.tools.guard === 'function') {
+    const disposeGuard = ctx.tools.guard((execution) => {
+      const agent = execution.agent
+      if (!agent || !isRootAgent(agent)) return undefined
+      if (execution.name === 'plan_worker_review') {
+        forcedInvocation.delete(agent.id)
+        return undefined
+      }
+      const armed = forcedInvocation.get(agent.id)
+      if (armed) {
+        if (execution.name === 'run_code') {
+          const code = execution.arguments?.code
+          if (typeof code === 'string' && code.includes('plan_worker_review')) return undefined
+        }
+        armed.attempted = execution.name
+        return armedNotice(agent)
+      }
+      const cfg = getConfig()
+      if (cfg.forceOnSubagent && isSubagentDelegationTool(execution.name)) {
+        forcedInvocation.set(agent.id, {
+          trigger: cfg.forcePipeline ? 'forcePipeline' : 'subagent',
+          source: '',
+          armedAt: Date.now(),
+          attempted: execution.name,
+        })
+        return armedNotice(agent)
+      }
+      return undefined
+    })
+    if (typeof ctx.effect === 'function') ctx.effect(() => disposeGuard)
+  }
+
+  if (typeof ctx.on === 'function') {
+    ctx.on('session/event', (session, event) => {
+      const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+      const agent = agents?.get?.(session?.id)
+      if (!agent || !isRootAgent(agent)) return
+      if (event?.type === 'turn/end') {
+        forcedInvocation.delete(agent.id)
+        return
+      }
+      const text = actualUserMessageText(event)
+      if (text === undefined) return
+      const cfg = getConfig()
+      if (cfg.forcePipeline) forcedInvocation.set(agent.id, { trigger: 'forcePipeline', source: text, armedAt: Date.now() })
+      else if (isPipelineInvocationTrigger(text)) forcedInvocation.set(agent.id, { trigger: 'prefix', source: text, armedAt: Date.now() })
+      else if (forcedInvocation.get(agent.id)?.trigger === 'subagent' && cfg.forceOnSubagent) return
+      else forcedInvocation.delete(agent.id)
+    }, { global: true })
+  }
+
+  // 热重载后接管已经跑偏的进行中会话：只看最后一条真实用户消息是否以触发指令开头。
+  try {
+    const agents = typeof ctx.get === 'function' ? ctx.get('agents') : undefined
+    for (const agent of agents?.list?.() ?? []) {
+      if (!isRootAgent(agent)) continue
+      const runState = agentRunState(agent)
+      if (runState && runState !== 'running') continue
+      const events = agent.session?.ownEvents?.() ?? []
+      for (let i = events.length - 1; i >= 0; i--) {
+        const text = actualUserMessageText(events[i])
+        if (text === undefined) continue
+        const cfg = getConfig()
+        if (cfg.forcePipeline) forcedInvocation.set(agent.id, { trigger: 'forcePipeline', source: text, armedAt: Date.now() })
+        else if (isPipelineInvocationTrigger(text)) forcedInvocation.set(agent.id, { trigger: 'prefix', source: text, armedAt: Date.now() })
+        break
+      }
+    }
+  } catch {
+    // 扫描只用于热重载接续；个别会话读取失败不影响新消息的强制路由。
+  }
 }
 
 /**
- * 单级三段式流水线核心：规划（校验失败重试）→ 可选人工确认 → 执行 ↔ 验收循环。
- * parent 是实际派生角色的代理：单级模式下为根代理，两级模式下为协调者子代理（depth 1）。
+ * 三段式流水线核心：规划（校验失败重试）→ 可选人工确认 → 执行 ↔ 验收循环。
+ * parent 是实际派生角色的根代理；角色模型取自「三级模型」标签页保存的配置。
  */
-async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
+async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg, hooks = {}) {
+  const onProgress = typeof hooks.onProgress === 'function' ? hooks.onProgress : () => {}
   const notes = []
   const workerReports = []
   const reviews = []
   let planSummary = ''
   let plan = {}
   let planJson = ''
-  // 三个角色各自声明预设；预设未注册或激活失败（broken）时返回 undefined，子代理继承父代理组合。
-  const [plannerPreset, workerPreset, reviewerPreset] = await Promise.all([
-    resolveRolePreset(ctx, ROLE_PRESETS.planner),
-    resolveRolePreset(ctx, ROLE_PRESETS.worker),
-    resolveRolePreset(ctx, ROLE_PRESETS.reviewer),
-  ])
-  // userQuestions.ask 只接受根代理：两级模式下由协调者发起流水线时仍向主会话根代理提问。
   let approvalAgent = parent
   try {
     approvalAgent = ctx.subagents.rootOf(parent) ?? parent
   } catch {
-    // 无法解析根代理时保留 parent；确认失败会在 askPlanApproval 内按既有策略处理。
+    // 无法解析根代理时保留 parent；确认失败会在 askPlanApproval 内按未批准处理。
+  }
+
+  const finish = (verdict, rounds, issues, extra = {}) => ({
+    kind: 'completed',
+    verdict,
+    rounds,
+    plan_summary: planSummary,
+    plan,
+    worker_reports: workerReports,
+    reviews,
+    final_issues: issues,
+    notes: notes.join('\n'),
+    ...extra,
+  })
+
+  const describeFailure = (info, cls) => {
+    const raw = nonEmpty(cls?.raw) ?? nonEmpty(info?.diagnostic) ?? nonEmpty(info?.output) ?? ''
+    return `（${cls?.label ?? info?.stopReason ?? 'error'}${raw ? `：${clip(raw, 300)}` : ''}）`
   }
 
   try {
-    // ── 1. 规划：读码 → 结构化方案（校验失败重试一次）
+    notes.push(`角色路由：${routeNote(ctx, 'planner', liveCfg.planner)}；${routeNote(ctx, 'worker', liveCfg.worker)}；${routeNote(ctx, 'reviewer', liveCfg.reviewer)}`)
+    onProgress('规划：等待方案设计模型')
+
+    // ── 1. 规划：读码 → 结构化方案（校验失败重试一次；超时/流中断可重试一次；402 不重试）
     let planResult = null
     let rejection = ''
     for (let attempt = 1; attempt <= PLANNER_ATTEMPTS; attempt++) {
-      signal?.throwIfAborted?.()
-      const attemptResult = await runChild(
-        ctx,
-        childSpec(ctx, {
-          label: '方案设计',
-          nickname: childName('plan', attempt),
-          prompt: plannerPrompt(task, attempt, rejection),
-          agentOptions: liveCfg.planner,
-          agentPreset: plannerPreset,
-          parent,
-          signal,
-          outputSchema: PLAN_SCHEMA,
-        }),
-      )
+      if (signal?.aborted === true) throw signal.reason ?? new Error('流水线被取消')
+      onProgress(attempt === 1 ? '规划：方案设计模型正在读码' : '规划：重试方案设计')
+      const attemptTimeout = AbortSignal.timeout(PLANNER_TIMEOUT_MS)
+      const attemptSignal = typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, attemptTimeout])
+        : attemptTimeout
+      let attemptResult
+      try {
+        attemptResult = await runChild(
+          ctx,
+          childSpec(ctx, {
+            label: '方案设计',
+            nickname: childName('plan', attempt),
+            prompt: plannerPrompt(task, attempt, rejection),
+            agentOptions: liveCfg.planner,
+            parent,
+            signal: attemptSignal,
+            outputSchema: PLAN_SCHEMA,
+          }),
+        )
+      } catch (error) {
+        if (signal?.aborted === true) throw error
+        attemptResult = { ok: false, stopReason: 'error', diagnostic: String(error?.message ?? error), output: '', name: 'plan' }
+      }
+      if (signal?.aborted === true) {
+        notes.push('流水线被取消（规划阶段）')
+        return finish('error', 0, ['调用被取消'])
+      }
       if (!attemptResult.ok) {
-        notes.push(`规划子代理异常结束（${attemptResult.stopReason}${attemptResult.diagnostic ? `：${attemptResult.diagnostic}` : ''}）`)
-        return emptyResult('error', 0, '', {}, notes.join('\n'), { workerReports, reviews })
+        const info = { diagnostic: attemptResult.diagnostic, output: attemptResult.output, stopReason: attemptResult.stopReason }
+        const cls = attemptTimeout.aborted && classifyFailure('planner', info).kind === 'other'
+          ? { kind: 'timeout', label: `规划超时（${Math.round(PLANNER_TIMEOUT_MS / 1000)}s）`, raw: '', retryable: true }
+          : classifyFailure('planner', info)
+        notes.push(`第 ${attempt} 次规划失败 — ${describeFailure(info, cls)}；${routeNote(ctx, 'planner', liveCfg.planner)}`)
+        if (cls.retryable && attempt < PLANNER_ATTEMPTS) continue
+        if (cls.kind === 'quota' || cls.kind === 'image-budget') notes.push('该失败类型不可重试，流水线终止')
+        return finish('error', 0, [`规划失败：${cls.label}`])
       }
       const problems = validatePlan(attemptResult.structured)
       if (problems.length === 0) {
@@ -751,25 +1120,29 @@ async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
       notes.push(`第 ${attempt} 次规划未通过校验 — ${rejection}`)
     }
     if (planResult === null) {
-      notes.push('规划连续两次未产出可用方案，流水线终止')
-      return emptyResult('error', 0, '', {}, notes.join('\n'), { workerReports, reviews })
+      notes.push('规划未产出可用方案，流水线终止')
+      return finish('error', 0, ['规划未产出可用方案'])
     }
 
     plan = planResult
     planSummary = typeof plan.summary === 'string' ? plan.summary : ''
     planJson = JSON.stringify(plan, null, 2)
+    const planKind = ['change', 'readonly', 'reply'].includes(plan.kind) ? plan.kind : 'change'
 
     // ── 2. 可选人工确认
     if (liveCfg.requireApproval) {
+      onProgress('等待用户确认计划')
       const approval = await askPlanApproval(ctx, approvalAgent, signal, planSummary, planJson)
       notes.push(approval.note)
       if (!approval.approved) {
-        return emptyResult('fail', 0, planSummary, plan, notes.join('\n'), {
-          workerReports,
-          reviews,
-          finalIssues: ['用户未批准计划，未进入执行阶段'],
-        })
+        return finish('fail', 0, ['用户未批准计划，未进入执行阶段'])
       }
+    }
+
+    // ── reply 类任务：无需执行与验收
+    if (planKind === 'reply') {
+      notes.push('规划判定 kind=reply：不需要执行与验收，直接结束')
+      return finish('pass', 0, [])
     }
 
     // ── 3. 执行 ↔ 验收 循环
@@ -777,7 +1150,8 @@ async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
     let finalIssues = []
     let round = 0
     for (round = 1; round <= maxRounds; round += 1) {
-      signal?.throwIfAborted?.()
+      if (signal?.aborted === true) throw signal.reason ?? new Error('流水线被取消')
+      onProgress(`第 ${round}/${maxRounds} 轮：执行模型改代码`)
 
       const workerResult = await runChild(
         ctx,
@@ -786,16 +1160,18 @@ async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
           nickname: childName('worker', round),
           prompt: workerPrompt(task, planJson, finalIssues),
           agentOptions: liveCfg.worker,
-          agentPreset: workerPreset,
           parent,
           signal,
           outputSchema: WORKER_SCHEMA,
         }),
       )
       if (!workerResult.ok) {
-        notes.push(`第 ${round} 轮执行子代理异常结束（${workerResult.stopReason}${workerResult.diagnostic ? `：${workerResult.diagnostic}` : ''}）`)
+        const info = { diagnostic: workerResult.diagnostic, output: workerResult.output, stopReason: workerResult.stopReason }
+        const cls = classifyFailure('worker', info)
+        notes.push(`第 ${round} 轮执行失败 — ${describeFailure(info, cls)}；${routeNote(ctx, 'worker', liveCfg.worker)}`)
+        if (cls.retryable) notes.push('执行阶段可能已产生部分文件改动，不自动重放；请查看工作区 diff 后人工决定是否重跑')
         verdict = 'error'
-        finalIssues = [`执行子代理异常结束：${workerResult.stopReason}`]
+        finalIssues = [`执行子代理异常结束：${cls.label}`]
         break
       }
       const workerStructured =
@@ -816,23 +1192,34 @@ async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
       // 只在缺少 structured_output 时附上原始文本，避免输出里出现 undefined 字段
       if (workerStructured === undefined) workerReport.raw_output = workerResult.output
       workerReports.push(workerReport)
+      onProgress(`第 ${round}/${maxRounds} 轮：验收模型核对 diff 与验收标准`)
 
-      signal?.throwIfAborted?.()
-      const reviewResult = await runChild(
-        ctx,
-        childSpec(ctx, {
-          label: `验收第${round}轮`,
-          nickname: childName('review', round),
-          prompt: reviewerPrompt(task, planJson, workerReports[workerReports.length - 1]),
-          agentOptions: liveCfg.reviewer,
-          agentPreset: reviewerPreset,
-          parent,
-          signal,
-          outputSchema: REVIEW_SCHEMA,
-        }),
-      )
+      let reviewResult
+      for (let reviewAttempt = 1; reviewAttempt <= 2; reviewAttempt++) {
+        if (signal?.aborted === true) throw signal.reason ?? new Error('流水线被取消')
+        reviewResult = await runChild(
+          ctx,
+          childSpec(ctx, {
+            label: `验收第${round}轮`,
+            nickname: childName('review', round * 10 + reviewAttempt),
+            prompt: reviewerPrompt(task, planJson, workerReports[workerReports.length - 1]),
+            agentOptions: liveCfg.reviewer,
+            parent,
+            signal,
+            outputSchema: REVIEW_SCHEMA,
+          }),
+        )
+        if (reviewResult.ok) break
+        const info = { diagnostic: reviewResult.diagnostic, output: reviewResult.output, stopReason: reviewResult.stopReason }
+        const cls = classifyFailure('reviewer', info)
+        notes.push(`第 ${round} 轮验收失败（第 ${reviewAttempt} 次）— ${describeFailure(info, cls)}；${routeNote(ctx, 'reviewer', liveCfg.reviewer)}`)
+        if (cls.retryable && reviewAttempt < 2) {
+          onProgress(`第 ${round}/${maxRounds} 轮：验收模型重试一次`)
+          continue
+        }
+        break
+      }
       if (!reviewResult.ok) {
-        notes.push(`第 ${round} 轮验收子代理异常结束（${reviewResult.stopReason}${reviewResult.diagnostic ? `：${reviewResult.diagnostic}` : ''}）`)
         verdict = 'error'
         finalIssues = [`验收子代理异常结束：${reviewResult.stopReason}`]
         break
@@ -876,27 +1263,19 @@ async function executePipeline(ctx, parent, task, maxRounds, signal, liveCfg) {
       if (round === maxRounds) notes.push(`已达最大轮数 ${maxRounds}，仍未通过验收`)
     }
 
-    return {
-      verdict,
-      rounds: reviews.length,
-      plan_summary: planSummary,
-      plan,
-      worker_reports: workerReports,
-      reviews,
-      final_issues: finalIssues,
-      notes: notes.join('\n'),
-    }
+    return finish(verdict, reviews.length, finalIssues)
   } catch (error) {
     const aborted = signal?.aborted === true
     notes.push(
       aborted
-        ? '流水线被取消（exec.signal aborted）'
+        ? '流水线被取消（job_kill 或调用方中止）'
         : `流水线异常：${error?.message ?? String(error)}`,
     )
-    return emptyResult('error', reviews.length, planSummary, plan, notes.join('\n'), {
+    const result = emptyResult('error', reviews.length, planSummary, plan, notes.join('\n'), {
       workerReports,
       reviews,
       finalIssues: [aborted ? '调用被取消' : String(error?.message ?? error)],
     })
+    return result
   }
 }

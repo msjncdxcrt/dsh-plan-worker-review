@@ -1,30 +1,17 @@
-# dsh-plan-worker-review 的 bundle 补丁：往当前 profile 插入一个插件实例（以及默认配置）。
-# 三个角色预设不写在这里，而是写进 presets/pwr-*.patch.yml，由 package.json 的
-# dsh.bundle.patch 数组逐个注册（与 @deepseek-ai/dsh-web-app 内置预设的装载方式一致）。
-#
-# 角色分工（质量 × 降本）：
-#   orchestrator 协调者，中档模型        a6/glm-5.4（仅 twoLevelMode: true 时启用）
+# dsh-plan-worker-review 的 bundle 补丁：向当前 profile 插入本插件并给出出厂默认值。
+# 三级角色默认（质量 × 降本）：
 #   planner  方案设计，质量优先        a6c/claude-opus-5-5
 #   worker   照方案执行，成本优先      a6/deepseek-v4.1-flash-1017（最便宜档）
-#   reviewer 独立验收，长上下文审查    a6/kimi-k3.1-pro（输入 $0.21，比 gpt-6.3-astra 便宜约 40 倍）
+#   reviewer 独立验收，长上下文审查    a6/kimi-k3.1-pro
 #
-# 两级子代理架构（twoLevelMode: true）：
-#   根代理(depth 0) → 协调者(depth 1) → planner/worker/reviewer(depth 2)
-#   要求宿主 @deepseek-ai/dsh-subagent 的 config.maxDepth >= 2；默认深度为 1，不满足时工具返回 verdict=error 并提示调大。
-#
-# 可换的备选（改下面 provider/model 即可，不需要动代码）：
-#   orchestrator: deepseek-v4.1-flash-1214
-#   planner : gemini-4-argon
-#   worker  : glm-5.3-flash / deepseek-v4.1-flash-1214
-#   reviewer: gpt-6.3-astra（更严谨但约贵 40 倍）
+# 这组值只是默认值。日常请在会话顶部「三级模型」标签页里分别选择 provider 与 model 并保存，
+# 保存结果按 profile 持久化到 plan-worker-review.settings.json，优先于这里，修改后下一次工具调用立即生效。
 - insert:
     - id: plan-worker-review
       name: dsh-plan-worker-review
       config:
-        orchestrator: { provider: a6, model: glm-5.4 }
         planner:  { provider: a6c, model: claude-opus-5-5 }
         worker:   { provider: a6, model: deepseek-v4.1-flash-1017 }
         reviewer: { provider: a6, model: kimi-k3.1-pro }
         maxRounds: 2
         requireApproval: false
-        twoLevelMode: false

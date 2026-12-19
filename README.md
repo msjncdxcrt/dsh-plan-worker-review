@@ -1,181 +1,124 @@
-# dsh-plan-worker-review
+# 规划 · 执行 · 验收（`dsh-plan-worker-review`）
 
-给 DSH 加一个工具 `plan_worker_review`：**贵模型规划 → 便宜模型执行 → 独立模型验收**的受控流水线。提供两种运行架构：
+一个 DSH 插件：让**三级模型各司其职**——方案设计、具体执行、独立验收——并把模型选择放在会话顶部、与「轨迹」「上下文」并列的 **「三级模型」** 标签页里。
 
-- **单级模式（默认，`twoLevelMode: false`）**：根代理直接派生 planner → worker → reviewer。
-- **两级模式（`twoLevelMode: true`）**：根代理先派生一个中档模型的协调者，由协调者把任务原样交给 `plan_worker_review` 调度 planner → worker → reviewer，并汇总结果。
-
-适合中等以上复杂度的代码 / 文档任务（跨多文件改动、有明确验收标准、值得先想清楚再动手）。完整流水线至少串三次模型会话，慢且贵：小改或纯问答让根代理直接做，不要调用本工具。两级模式下协调者不会自行完成任务，若它绕过了流水线，结果是 `verdict: "error"` 而不是 pass。
-
-- 版本：0.1.0
-- 引擎要求：`dsh >= 0.2.2-rc.1`（在 DSH 0.3.0-rc.4 上核对宿主契约，并用真实模型完成规划 → 执行 → 验收的全流程验收）
-- 类型：bundle（`cordis.patch.yml` 插入插件实例，`presets/pwr-*.patch.yml` 注册三个角色预设）
+- **普通插件，不是模式**：不注册 Agent Preset，不需要切换工作模式，不增加协调者；安装后就是 `plan_worker_review` 工具 + 顶部「三级模型」标签页。
+- **后台 job（0.5.0）**：`plan_worker_review` 调用后立即返回 `{ kind: 'started', jobId }`，规划 → 执行 → 验收在宿主 `jobs` 服务中运行（`kind: 'pwr'`），不占用本次 tool call、不受 `run_code` 超时约束。用 `job_output({ job_id, wait: true })` 取最终报告、`job_list` 看进度、`job_kill` 取消。
+- **三级模型自由配置**：每一级都可以从当前已配置的 Provider 和模型目录里任选，保存后下一次调用立即生效，无需重启。
+- **全局设置，按会话使用**：设置保存在当前 profile 的 `plan-worker-review.settings.json`；所有会话共用这一套三级模型。
+- **强制调用（0.2.2）**：当用户以「调用 PLAN · WORK · REVIEW」「调用 plan_worker_review」「调用三级模型/三级代理/三级流水线」等明确指令开头时，模型会收到醒目引导；即使模型想先自己用 `pwsh`、读文件或写脚本开工，宿主 `tools.guard` 也会硬性拒绝，直到它真正发起 `plan_worker_review` 调用。
+- **直接强制流水线开关（0.4.0）**：在「三级模型」标签页打开「强制流水线」（`forcePipeline`）后，**每条新的真实用户消息都直接自动走三级流水线**，不用再写任何调用前缀；关闭只释放由直接强制产生的等待状态，不会误清因调用子代理而进入的强制状态。
+- **调用子代理时强制流水线开关（0.4.0）**：独立开关「调用子代理时强制流水线」（`forceOnSubagent`，默认 `false`）开启后，普通任务不干预；根代理一旦尝试调用 `subagent`、`subagent_fork` 或 `subagent_*` 委派工具，就由宿主 guard 硬性拦截并进入强制状态，要求改用 `plan_worker_review`。它和直接强制开关独立保存、可同时开启，直接强制优先。同一页面还可设置最大执行-验收轮数与执行前确认计划，并实时显示开关、保存状态和自定义状态。
 
 ## 安装
 
-本目录就是插件包根。用宿主插件管理按 bundle 安装（安装目录指向本目录）：
+在 DSH 里以本地 bundle 安装（源码目录或打包后的 `.tgz` 均可）：
 
-```
-plugin_manager install_bundle { target: "F:\\project\\dsh-plan-worker-review" }
-```
-
-`package.json` 的 `dsh.bundle.patch` 会按顺序装载四个补丁层：
-
-1. `./cordis.patch.yml`：插入 `plan-worker-review` 插件实例及默认配置
-2. `./presets/pwr-planner.patch.yml`：注册 `pwr-planner`（方案设计）
-3. `./presets/pwr-worker.patch.yml`：注册 `pwr-worker`（执行）
-4. `./presets/pwr-reviewer.patch.yml`：注册 `pwr-reviewer`（验收）
-
-安装或更新后重新加载 DSH，让宿主装载新增补丁层；改动生效后新开一轮对话再调工具。`presets/*.patch.yml` 已通过 `package.json` 的 `exports` 和 `files` 暴露/打包。
-
-## 配置
-
-配置项在 `cordis.patch.yml` 里（bundle 默认值），也可在 profile 配置中覆盖同名插件实例的 `config`。所有配置字段（四个角色对象及 `maxRounds` / `requireApproval` / `twoLevelMode`）都带 `.volatile()`，在设置界面修改后通过 `ctx.fiber.effectiveConfig` 实时读取，无需重启插件。
-
-```yaml
-- insert:
-    - id: plan-worker-review
-      name: dsh-plan-worker-review
-      config:
-        orchestrator: { provider: a6, model: glm-5.4 }
-        planner:  { provider: a6c, model: claude-opus-5-5 }
-        worker:   { provider: a6, model: deepseek-v4.1-flash-1017 }
-        reviewer: { provider: a6, model: kimi-k3.1-pro }
-        maxRounds: 2
-        requireApproval: false
-        twoLevelMode: false   # 设为 true 启用两级子代理（需宿主 @deepseek-ai/dsh-subagent 的 config.maxDepth >= 2）
+```powershell
+# Agent / 工具：plugin_manager install_bundle，target 指向目录或 tgz
+# 例如：target = file:F:/project/dsh-plan-worker-review
+# 或：  target = F:/project/dsh-plan-worker-review-0.5.0.tgz
 ```
 
-### 三级模型配置
+安装或更新后重新打开 DSH（或等待插件热重载）。插件要求宿主提供 `@deepseek-ai/dsh-subagent`（`maxDepth >= 1` 即可，三级是一轮内串行三个子代理，不是三层嵌套）。
 
-模型按质量 × 成本分为三档，协调者只在两级模式启用；单级模式不调用 orchestrator 模型。
+## 怎么用
 
-| 档位 | 角色 | 默认模型 | 职责与取舍 |
-| --- | --- | --- | --- |
-| 中档 | `orchestrator` 协调者 | `glm-5.4` | 两级模式下做复杂度判断、调度、汇总；不替三个角色干活。可换 `deepseek-v4.1-flash-1214` |
-| 高档 | `planner` 方案设计 | `a6c/claude-opus-5-5` | 读码、拆步骤、写验收标准。该模型当前在 `a6c` provider；可换 `a6/gemini-4-argon`（方案风格略发散） |
-| 低档 | `worker` 执行 | `deepseek-v4.1-flash-1017` | 照已定稿方案改代码、跑验证，成本优先。可换 `glm-5.3-flash`（中文注释更听话）或 `deepseek-v4.1-flash-1214`（指令跟随更稳） |
-| 高档 | `reviewer` 验收 | `kimi-k3.1-pro` | 独立只读审查 diff、重跑命令；输入 $0.21 / 1M，适合读大 diff。可换 `gpt-6.3-astra`（更严谨、误判少，约贵 40 倍；仅在风险高时换） |
+1. 在任意会话顶部点击 **「三级模型」**（位于「轨迹」和「上下文」之间）。
+2. 在「方案设计 / 具体执行 / 独立验收」三张卡片里分别选择 Provider 与 Model；按需设置「最大执行-验收轮数」「执行前确认计划」。
+3. **想省掉触发前缀时**：打开「强制流水线」开关并点击 **保存设置**。此后该 profile 下每条新的真实用户消息都会直接路由到规划 → 执行 → 独立验收，直接输入任务即可，例如「把登录接口的错误处理补完整并跑测试」。
+4. **只想在模型试图委派子代理时强制走流水线**：独立打开「调用子代理时强制流水线」并保存。正常任务仍可由根代理直接处理；根代理一旦尝试调用 `subagent`、`subagent_fork` 或任意 `subagent_*`，该调用被硬性拦截，返回文案包含「已启用调用子代理时强制流水线，请改用 plan_worker_review」，本回合之后其它工具也被拦，直到实际调用 `plan_worker_review` 或回合结束。两个开关可以单独开，也可以同时开；同时开启时，「强制流水线」在下一条新的真实用户消息到达时直接生效并优先。保存后，直接强制从下一条新的真实用户消息起生效，子代理触发从下一次委派调用尝试起生效。
+5. 也可以两个开关都关闭，继续用显式句首指令；三种触发方式共用同一套三级模型与同一道宿主 guard：
 
-| 字段 | 默认 | 说明 |
-| --- | --- | --- |
-| `orchestrator.provider` / `.model` | `a6` / `glm-5.4` | 协调者模型，仅 `twoLevelMode: true` 时使用 |
-| `planner.provider` / `.model` | `a6c` / `claude-opus-5-5` | 方案设计模型 |
-| `worker.provider` / `.model` | `a6` / `deepseek-v4.1-flash-1017` | 执行模型（最便宜档，$0.036 / $0.5 per 1M） |
-| `reviewer.provider` / `.model` | `a6` / `kimi-k3.1-pro` | 验收模型 |
-| `maxRounds` | `2` | 执行-验收最多几轮，夹到 1..5；工具参数 `max_rounds` 可单次覆盖 |
-| `requireApproval` | `false` | 规划完成后、执行前用 `userQuestions` 问是否按此计划执行 |
-| `twoLevelMode` | `false` | `true` 时启用两级子代理架构；要求宿主 `@deepseek-ai/dsh-subagent` 的 `config.maxDepth >= 2` |
-
-`provider` / `model` 必须是非空字符串，否则插件在 `apply` 阶段直接报错（宁可启动失败也不要静默降级）。角色可整体替换，改 `provider`/`model` 即可，不需要动代码。
-
-## 两级子代理架构
-
-```
-根代理（depth 0，用户会话，负责向用户汇报）
-└── 协调者 orchestrator（depth 1，a6/glm-5.4，继承根代理工具组合，不套角色预设）
-    ├── planner（depth 2，pwr-planner 预设，a6c/claude-opus-5-5）
-    ├── worker 第 N 轮（depth 2，pwr-worker 预设，a6/deepseek-v4.1-flash-1017）
-    └── reviewer 第 N 轮（depth 2，pwr-reviewer 预设，a6/kimi-k3.1-pro）
+```text
+调用 PLAN · WORK · REVIEW 修复 calc.js 的 add() 并跑通 test.js。
 ```
 
-### 一次调用的完整时序
+也可以说「调用 plan_worker_review：…」或「调用三级代理：…」。工具由根代理调用；子代理内的嵌套调用会被拒绝。标签页只负责配置，不触发任务。
 
-1. 根代理调用 `plan_worker_review({ task, max_rounds? })`。插件读取实时配置；`twoLevelMode` 为 `true` 时进入 `executeTwoLevel`。
-2. `executeTwoLevel` 先检查 `ctx.subagents.resolveMaxDepth()`：小于 `2` 时不派生任何代理，直接返回 `verdict: "error"` 并在 `notes` / `final_issues` 说明需要调大深度或关闭两级模式。
-3. 用 `randomUUID()` 生成协调者 `childId`，**先**登记 `activeOrchestrators`（协调者 id → 本次流水线状态），再调用 `ctx.subagents.startActivation` 启动协调者子代理（`delivery: 'caller'`、角色模型取 `liveCfg.orchestrator`）。
-4. 协调者收到原始任务与调度规则：
-   - **无论任务看起来多简单，都必须实际调用一次同一个 `plan_worker_review` 工具**，`task` 传原始任务全文不被改写，`max_rounds` 传本次上限。规则禁止它自己改文件或直接完成任务，也禁止用 `subagent` / `subagent_fork` / `workflow` 另起代理；只调用一次、不伪造结果。工具返回后只做中文汇总。
-5. 协调者调用工具时，`execute()` 先查 `activeOrchestrators.get(parent.id)`；命中后把它当作本次流水线的父代理，直接执行提取出来的 `executePipeline`（不再递归进入两级模式）。因此根代理(depth 0) → 协调者(depth 1) → 三个角色(depth 2)刚好用掉深度 0/1/2。协调者请求的 `max_rounds` 不能超过根代理初始给定的上限；重复调用返回已缓存的同一结果，尚未出结果时并发重复调用会被拒绝。
-6. `executePipeline` 依次派生规划、执行、验收子代理；它们都以协调者为 `parent`（depth 2），模型取 `planner` / `worker` / `reviewer` 配置，并显式带上对应的角色 `agentPreset`。需要人工确认时，`requireApproval` 通过 `rootOf(parent)` 找到根代理身份发起 `userQuestions`，由用户会话确认。
-7. 协调者结束前，`executeTwoLevel` 在 `finally` 中 `dispose()` 协调者并清理 `activeOrchestrators` 登记；即使异常或取消也只回收一次。
-8. 结果合并规则：
-   - 协调者实际调用过流水线：以流水线的结构化结果为准（`verdict`、`rounds`、`plan` 等原样返回），`notes` 末尾追加截断到 500 字的 `协调者汇总：…`。即使协调者结束原因不是 `completed`，已取得的流水线结果仍保留。
-   - 协调者 `completed` 且未调用流水线（例如它自己动手改了文件）：返回 `verdict: "error"`、`rounds: 0`，`notes` 记录「未调用 plan_worker_review」及协调者回复（截断 600 字），`final_issues` 注明「协调者绕过了 plan_worker_review 流水线」。**不会**报成 pass：未经 worker 与独立 reviewer 验收的结果不视为通过。
-   - 协调者非正常结束、抛错或取消：返回 `verdict: "error"`，原因写入 `notes` 与 `final_issues`。
+### 强制路由规则（0.4.0）
 
-### 深度要求
+两个开关彼此独立，armed 标记记录 `trigger`：`forcePipeline`（直接强制）、`prefix`（显式前缀）或 `subagent`（委派拦截）。`forcePipeline` 与新增的 `forceOnSubagent` 都是布尔值，默认均为 `false`，分别保存，互不覆盖。
 
-宿主 `@deepseek-ai/dsh-subagent` 的 `config.maxDepth` 默认为 `1`。两级模式三角色在 depth 2，必须在 profile 的 `cordis.patch.yml` 里把 `- id: subagent` 实例的 `config.maxDepth` 调到 `2`（或更大）。这是 profile 全局配置；不想调整时保持 `twoLevelMode: false` 使用单级模式（根代理 depth 0 直接派生 depth 1 的三个角色）。
+- **直接强制优先（`forcePipeline=true`）**：根代理收到的每条 `source.kind === 'user'` 的新消息都会立即进入 armed，`trigger='forcePipeline'`，不要求任何前缀，也不限任务类型。无论 `forceOnSubagent` 是否开启，都优先直接强制，无需等待一次子代理调用才进入强制状态。系统注入的运行时上下文、goal 自动续跑等非用户消息不会触发。保存开启后从下一条新的真实用户消息起生效。
+- **调用子代理时强制（`forceOnSubagent=true`，`forcePipeline=false`）**：正常任务不干预，未 armed 时根代理调用 `read`、`pwsh`、`edit`、`run_code`、`plan_worker_review` 等普通工具都直接放行。只有根代理尝试调用名称严格等于 `subagent` 或以 `subagent_` 开头（含 `subagent_fork` 与全部 `subagent_*`）的原生委派/子代理工具时，guard 才硬性拦截该调用、写入 `trigger='subagent'` 的 armed（`source` 为空），并返回包含连续原句「已启用调用子代理时强制流水线，请改用 plan_worker_review」的宿主拦截说明。此后同一回合的其它普通工具也被拦，直到根代理实际调用 `plan_worker_review` 或 `turn/end` 清除状态。若此时 `forcePipeline` 也开启，则按直接强制口径处理并提示直接强制文案。
+- **误拦边界**：未 armed 时，`plan_worker_review`、`read`、`pwsh`、`edit`、`run_code` 以及不以 `subagent_` 开头的近似名称（例如 `subagentx`）都不会被第二开关拦截。非根子代理（`origin='subagent'` 或 `delegationDepth>0`）的工具调用永不经过这道拦截，包括 `plan_worker_review` 内部 planner / worker / reviewer 三个角色；已经 armed 的根代理除外，它们按当前 armed 的 trigger 受对应门禁约束。
+- **armed 时仍可调用流水线**：根代理调用 `plan_worker_review` 始终放行并立刻清除该根代理的 armed，三种 trigger 一视同仁；流水线执行完后即可正常读取结果、向用户汇报或继续后续工作。`run_code` 仅在 `arguments.code` 是字符串且包含 `plan_worker_review` 时放行顶层程序，其它顶层调用（含 `subagent` / `subagent_fork` / `subagent_*` 以及未引用流水线的 `run_code`）都会被拦并返回对应口径的明确原因；放行的 `run_code` 内其它不相关嵌套工具调用仍受 guard 约束。
+- **显式前缀（`forcePipeline=false` 时仍保留）**：句首动作 `调用/启动/运行/执行/使用/用/走` + `PLAN · WORK · REVIEW`、`plan_worker_review` 或 `tools.plan_worker_review`，或 + `三级模型/三级代理/三级流水线`。疑问句、吐槽句、普通消息与运行时注入不触发。新前缀用户消息会把该根代理的 armed 记为 `trigger='prefix'`；关闭任一开关都不会清除 `prefix`，仍需 `plan_worker_review`、`turn/end` 或下一条重新评估后不满足条件的真实用户消息来释放。
+- **事件一致性**：新的真实 `user/message` 会重新评估该根代理：`forcePipeline` 开 → 覆盖为 `forcePipeline` armed；否则命中前缀 → 覆盖为 `prefix` armed；否则若已有 `trigger='subagent'` 且 `forceOnSubagent=true`，非前缀真实用户文本也保留该 armed；其余情况删除。`assistant/message`、`tool/call`、`tool/result` 等非真实用户事件不重新评估、也不会清除 `subagent` 或其它已 armed 状态；`turn/end` 清除该根代理所有 trigger。子代理会话不参与根状态机。
+- **关闭、独立保存与恢复默认**：保存 `forcePipeline=false` 只释放 `trigger='forcePipeline'` 的 armed，`trigger='subagent'` 与 `trigger='prefix'` 保持；保存 `forceOnSubagent=false` 只释放 `trigger='subagent'` 的 armed，直接强制与 `prefix` 保持。关闭子代理开关不禁用显式前缀。`reset` 清除个人覆盖后，按插件默认层的 effective 值释放对应的 `forcePipeline` / `subagent` armed，`prefix` 始终保留。两个开关的值分别写入设置文件，重新加载仍生效。关闭第二开关也不会撤销直接强制；关闭直接强制不会误清已由第二开关触发的会话。
+- **热重载接续**：插件重载时扫描仍在运行的根会话，读取最后一条真实用户消息；若生效配置开启 `forcePipeline`，按 `trigger='forcePipeline'` 接管，否则若该消息命中显式前缀，按 `trigger='prefix'` 接管，其它情况不写入。armed Map 是运行时内存状态，`subagent` 触发不能仅从事件历史恢复：重载前因拦截委派而 armed、尚未调用流水线的会话，重载后可再次尝试委派触发，或到 `turn/end` 自然结束；不要依赖热重载保留该标记。
+- 这是一层工具调用门禁，不改变当前会话的模型，也不拦截普通对话。若任务需要人工确认等情况，由流水线内部既有机制处理。
 
-## 角色 Agent Preset 使用
+## 默认三级模型
 
-三个预设随 bundle 自动注册，不需要手动在 `cordis.patch.yml` 里引用；`index.js` 里的 `ROLE_PRESETS` 保存角色 → 预设 id 的映射。
+| 级别 | 角色 | 默认路由 | 职责 |
+|---|---|---|---|
+| 一级 | `planner` 方案设计 | `a6c / claude-opus-5-5` | 读码、拆步骤、写可机械执行的方案与验收标准，不改文件 |
+| 二级 | `worker` 具体执行 | `a6 / deepseek-v4.1-flash-1017` | 按方案修改代码并运行验证；失败时根据验收意见返工 |
+| 三级 | `reviewer` 独立验收 | `a6 / kimi-k3.1-pro` | 只读核对真实改动、独立重跑验证命令，给出 pass / fail 与证据 |
 
-| Preset id | 补丁文件 | 显示名 | 能力组合 |
-| --- | --- | --- | --- |
-| `pwr-planner` | `presets/pwr-planner.patch.yml` | 流水线 · 方案设计 | 只读：文件读取/glob/grep；`tool-fs` 的 `write`/`edit`/`applyPatch` 全关，只跑只读验证命令。Persona 要求输出可机械执行的方案与可判定的验收标准 |
-| `pwr-worker` | `presets/pwr-worker.patch.yml` | 流水线 · 执行 | 读写：`read`/`write`/`edit`/`applyPatch` 开启，可运行命令。Persona 要求严格按定稿计划修改并报告，不擅自扩大范围 |
-| `pwr-reviewer` | `presets/pwr-reviewer.patch.yml` | 流水线 · 验收 | 只读：与 planner 相同的只读文件工具，独立核对真实 diff、验收标准与命令输出。Persona 要求只有满足验收标准且有 `checked` 证据才给 `pass`，否则 `fail` 并列缺失项 |
+这些默认值只是初始值；在标签页保存后，以你选择的三级模型为准。默认路由必须已在 profile 的 LLM provider 列表中存在，否则请先在标签页里换成可用模型或点「恢复默认」。
 
-每个预设都包含：固定角色 Persona（`complete: true`、`includeRuntimeContext: false`）、`agent-instructions`（`maxBytes: 65536`）、只读搜索工具、按平台启停的 shell（Windows 用 `tool-pwsh`，其他平台用 `tool-bash`）、后台任务工具，以及隔离的 `compaction` 组（基础压缩、`/compact` 命令、工具结果裁剪）。三个预设都**不含** `subagent` / `subagent_fork` / `workflow` 工具，所以角色不能再向下派生。
+## 设置存储与优先级
 
-启用选择规则：
+- 页面保存路径：`<profile>/plan-worker-review.settings.json`（默认 profile 目录来自 `DSH_PROFILE_DIR`，否则 `~/.dsh/profiles/<DSH_PROFILE || desktop>`）；可用环境变量 `DSH_PLAN_WORKER_REVIEW_SETTINGS` 指向别的文件。
+- 保存内容为与插件默认值的差异（三级 `{provider, model}`，以及 `maxRounds` / `requireApproval` / `forcePipeline` / `forceOnSubagent`）；两个强制开关是两个独立的布尔字段。
+- 优先级：**标签页已保存值 > 插件配置层默认值（`cordis.patch.yml` / profile 覆盖）**。删除设置文件或点击「恢复默认」即回到默认值。
+- 写入采用临时文件 + 原子重命名；读取到缺失或损坏文件时退回默认值。宿主 RPC 只接受已认证的 owner 浏览器连接，并校验 Provider/Model 为非空字符串。
+- 每次调用 `getConfig()` 都会比对设置文件的 mtime/size 指纹；文件被 RPC 保存、手动编辑或外部进程改动后自动重新加载（0.5.0）。
 
-- 单级和两级模式的三个角色都会自动尝试套用对应预设；协调者不套角色预设，继承根代理组合。
-- 每次 `executePipeline` 通过 `ctx.get('agentPresets').list()` 查询宿主注册表，只有预设已注册且 `broken === undefined` 时才显式传给 `startActivation`。注册表缺失、读取失败、预设损坏或 id 不存在时，该角色省略 `agentPreset`，回退为继承父代理组合继续跑，角色模型仍取 `planner/worker/reviewer` 配置，不会让整条流水线失败。
-- 预设只决定角色性格与可用工具；要换模型改插件配置里的 `provider`/`model`，无需修改预设。
+## 工作流程
 
-## 工具参数
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| `task` | string，必填 | 任务描述：目标、涉及文件/模块、约束、验收期望。planner 会自己去读代码确认现状 |
-| `max_rounds` | number，可选 | 执行-验收最多几轮，1..5；缺省用 `maxRounds`。两级模式下不得超过根代理本次给定的上限 |
-
-单级模式下只有根代理能调用，普通子代理内嵌套调用会被拒绝。两级模式下，根代理启动且登记在 `activeOrchestrators` 的协调者可以调用同一工具，插件把它路由为本次流水线的父代理；其他子代理仍被根代理校验拒绝。
-
-## 输出
-
-结构化结果（同时渲染成一段中文摘要）：
-
-- `verdict`：`pass` / `fail` / `error`
-- `rounds`：实际跑完的执行-验收轮数；两级模式下协调者绕过流水线直接结束时为 `0`（此时 `verdict` 为 `error`）
-- `plan_summary`：规划摘要
-- `plan`：完整方案 JSON（`summary` / `files_to_modify` / `steps` / `verify_commands` / `acceptance_criteria` / `risks`）
-- `worker_reports[]`：每轮执行的摘要、改动文件、验证结果
-- `reviews[]`：每轮验收的判定、问题清单、实际检查证据
-- `final_issues[]`：轮次耗尽仍未解决的问题，或异常/取消原因
-- `notes`：协调者汇总、子代理异常、证据门槛触发、取消等过程记录
-
-失败不会炸掉工具调用：子代理 `stopReason !== 'completed'`、结构化输出缺失、调用被取消，都会记进 `notes` 并把 `verdict` 置为 `error`。两级模式返回的 `verdict` 以实际流水线结果为准，协调者只是追加汇总说明。
-
-## 证据门槛
-
-验收者给 `pass` 但 `checked` 为空（没列任何看过的文件 / 跑过的命令）时，强制改判 `fail` 并追加问题「验收者未提供任何检查证据」。这条闸门不要关——它是"客套通过"的唯一有效拦截。
-
-## 目录结构
-
+```text
+根代理 plan_worker_review(task)  →  立即返回 { kind: 'started', jobId: 'pwr-…' }
+  │   宿主 jobs.start({ kind: 'pwr', owner: parent.id, outputLimitBytes: 16384, run, cancel })
+  │   （旧宿主无 jobs 服务时退回同步执行，直接返回 completed 结果）
+  ├─ planner（方案）── structured_output: kind / summary / files_to_modify / steps / verify_commands / acceptance_criteria / risks / notes
+  │     · 只读预算：首次最多 12 次工具调用，重试减半；硬超时 180s；校验失败重试一次
+  │     · kind='reply' → 跳过 worker/reviewer，直接 verdict='pass', rounds=0
+  ├─ [可选 requireApproval] 由用户批准计划；服务不可用 / 未回答 → 按未批准处理，verdict='fail'
+  └─ 第 N 轮（N = 1..maxRounds）
+       ├─ worker（执行）── structured_output: summary / files_changed / verify_results / notes
+       └─ reviewer（验收）── structured_output: verdict / summary / issues / checked
+              ├─ pass → 结束（checked 为空则强制改判 fail）
+              └─ fail → 带问题清单回到 worker（下一轮）
 ```
+
+- 返回形状有两种：`started`（`{ kind, jobId }`，后台运行）与 `completed`（`verdict` / `rounds` / `plan_summary` / `plan` / `worker_reports` / `reviews` / `final_issues` / `notes`）。后台 job 的最终报告放在 `job_output` 的 `result` 文本里（首行 `verdict=… 轮数=…`）。
+- 同一个根代理同时只保留一条在跑：重复调用返回已有 `jobId`。进程内 `activeJobs` 只记录本插件的在跑项；插件热重载后新实例不会自动接管旧 job，需要看 `job_list` 里是否已有 `pwr` job。
+- 完成通知：job 结算后宿主唤醒仍在线或空闲的根代理；唤醒消息为 `tool-jobs` 来源，不会重新触发强制流水线。
+- 取消：`job_kill({ job_id })` 触发 `AbortController.abort`，子代理 signal 随之中止，结果以 `verdict='error'` 结束，备注写「流水线被取消」。
+- 失败分类（`classifyFailure`）：`402 / quota` 不重试、立即 `error`；`stream idle timeout` / `timeout` 仅在 planner、reviewer 重试一次，worker 不自动重放（可能已改了一半文件）；`image budget` 不重试并透传诊断；其它错误不重试。
+- 验收证据：reviewer 声称 `pass` 却未给 `checked` 证据时改判 `fail`；reviewer 输出不合法最多重试一次，仍无结构化结论则 `error`。
+- 角色职责由各自的提示词约定；由于不注册任何 Agent Preset，子代理沿用调用方当前的工具组合。需要硬隔离工具权限时，应在宿主侧为相应角色另行配置工具策略，本插件不修改全局工具权限，也不替宿主绕过权限。
+
+## 配置项（插件默认层）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `planner.provider` / `.model` | `a6c` / `claude-opus-5-5` | 一级方案设计模型 |
+| `worker.provider` / `.model` | `a6` / `deepseek-v4.1-flash-1017` | 二级执行模型 |
+| `reviewer.provider` / `.model` | `a6` / `kimi-k3.1-pro` | 三级独立验收模型 |
+| `maxRounds` | `2`（1..5） | 执行 ↔ 验收最多轮数；单次调用可用 `max_rounds` 参数覆盖 |
+| `requireApproval` | `false` | 计划产出后是否先让用户批准再执行 |
+| `forcePipeline` | `false` | 强制流水线（直接强制）：开启后每条新的真实用户消息立即自动走三级流水线，无需调用前缀；优先于子代理触发。保存关闭只释放 `trigger='forcePipeline'` 的 armed |
+| `forceOnSubagent` | `false` | 调用子代理时强制流水线：开启后普通任务不干预，仅根代理尝试调用 `subagent` / `subagent_fork` / `subagent_*` 时硬性拦截并提示改用 `plan_worker_review`，同回合后续工具被拦直至实际调用或 `turn/end`；保存关闭只释放 `trigger='subagent'` 的 armed |
+
+日常调模型请用顶部标签页；`cordis.patch.yml` 中的 `config` 仅作为未保存个人覆盖时的默认层。修改默认层后需重载宿主；更改 API Key 或 Provider 列表请用 DSH 的模型设置页面。
+
+## 安装结构
+
+```text
 dsh-plan-worker-review/
-  package.json              # bundle 声明：dsh.bundle.patch 装载实例补丁 + 3 个预设补丁
-  cordis.patch.yml          # 默认实例、三级模型配置与 twoLevelMode
-  index.js                  # apply(ctx, config)、executeTwoLevel、executePipeline、角色预设解析
-  presets/
-    pwr-planner.patch.yml   # 只读方案设计预设
-    pwr-worker.patch.yml    # 可读写执行预设
-    pwr-reviewer.patch.yml  # 只读验收预设
-  locale/zh.json            # 插件市场/详情页中文文案
-  locale/en.json
-  docs/DETAIL.md            # 原理、返回值、实现依据（含宿主源码行号）
-  icon.svg
-  README.md
+  package.json          # dsh.bundle.patch + dsh.client（web）
+  cordis.patch.yml      # 只插入一个插件实例 plan-worker-review
+  index.js              # Host：工具、三段式流水线、设置持久化与 RPC
+  client.js             # Web：conversation.view 的「三级模型」标签页
+  docs/DETAIL.md        # 设计与实现细节
+  locale/*.json, icon.svg
 ```
 
-## 故障排查
+## 卸载
 
-| 现象 | 原因 / 处理 |
-| --- | --- |
-| `verdict: error`，提示 `两级模式需要宿主 @deepseek-ai/dsh-subagent 的 config.maxDepth >= 2` | 当前宿主最大派生深度不足。把 profile 中 `- id: subagent` 实例的 `config.maxDepth` 调到至少 `2`，或关闭 `twoLevelMode` |
-| `plan_worker_review 只允许根代理调用` | 普通子代理里调用了工具。单级模式改由根代理发起；两级模式只允许插件自己启动并登记的协调者调用 |
-| `协调者异常结束：…` / `协调者已发起流水线，禁止并发重复调用` | 协调者模型异常或用并发工具调用重复触发同一次流水线。看 `notes` 中的诊断；确认模型可用，重试时只发起一次调用 |
-| `verdict: error` + `notes` 里有 `异常结束（aborted）` | 调用被取消或超时；确认 `max_rounds` 与任务规模是否匹配 |
-| `notes` 里有 `规划连续两次未产出可用方案` | planner 模型太弱或任务描述太模糊；换 planner 或把 `task` 写具体 |
-| 每次都 `fail` 且 `final_issues` 反复相同 | 方案本身不可行：看 `plan.steps` 是否与仓库实际结构对得上 |
-| 模型名报选择失败 | `provider`/`model` 组合在宿主里不存在，换成当前 profile 可用的模型 |
-
-## 开发约定
-
-- 宿主契约以运行时源码为准，`docs/DETAIL.md` 里列了每个 API 的出处行号；升级 DSH 后如报 schema 校验错，先看 `dsh-tools/src/schema.ts` 的 author DSL 规则有没有变（object 必须显式 `additionalProperties`，不支持 `anyOf`）。
-- `index.js` 只从 `@deepseek-ai/dsh-tools` 取 `defineTool`、从 `@deepseek-ai/schemastery` 取配置 Schema，另用 `node:crypto` 生成协调者 id；子代理接口来自运行时服务 `ctx.subagents`，不 import `@deepseek-ai/dsh-subagent`（那里只有类型，运行时用不到）。
-- 新增角色预设时，同时更新 `presets/pwr-*.patch.yml` 的 `config.id`、`package.json` 的 `exports` 与 `dsh.bundle.patch` 以及 `index.js` 的 `ROLE_PRESETS`/`resolveRolePreset`。
+在 DSH 插件管理中停用或卸载 `dsh-plan-worker-review`。如需清除个人三级模型设置，同时删除 `<profile>/plan-worker-review.settings.json`。本插件不保留 Agent Preset；卸载后 `pwr-*` 预设不会残留。

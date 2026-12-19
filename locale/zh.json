@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "规划-执行-验收流水线",
-    "description": "贵模型规划、便宜模型执行、独立模型验收的受控流水线，注册工具 plan_worker_review。",
+    "description": "贵模型规划、便宜模型执行、独立模型验收的三级流水线。注册 plan_worker_review 工具，并在会话顶部增加「三级模型」标签页，可自由选择三级模型。",
     "detail": "docs/DETAIL.md"
   }
 }
